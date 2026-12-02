@@ -26,6 +26,25 @@ loki:
         env: "staging"
       target: "loki-b"
 
+# Optional: mirror selected Loki streams to the MU Server (V2Fly access logs).
+# Omit this section or keep `enabled: false` for plain Loki routing; no token
+# or queue file is needed then. See README "Webhook fan-out".
+webhook:
+  enabled: false
+  url: "https://mu-api.example.com/internal/v1/loki/v2fly"
+  bearer_token_env: "MU_ACCESS_WEBHOOK_TOKEN"
+  match:
+    service: "v2ray"             # example only: use the labels of the real push
+  node_label: "node_id"          # example only: label that maps to a MU node
+  timeout_ms: 5000
+  queue:
+    path: "/var/lib/loki-gateway/webhook.db"   # put on a persistent volume
+    max_pending_bytes: 268435456               # 256 MiB of undelivered payload
+    # max_failed_bytes: 268435456              # cap for rejected batches kept for inspection
+  # retry:
+  #   initial_backoff_ms: 1000
+  #   max_backoff_ms: 300000
+
 store:
   redis:
     default:

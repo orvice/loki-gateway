@@ -39,6 +39,12 @@ func RegisterPushRoutes(r gin.IRoutes, push PushProcessor) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid loki push payload"})
 			return
 		}
+		if errors.Is(err, service.ErrWebhookUnavailable) {
+			logger.Error("webhook queue unavailable, refusing push", "error", err)
+			c.Header("Retry-After", "5")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "webhook queue unavailable"})
+			return
+		}
 		if err != nil {
 			logger.Error("push handling failed", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "push handling failed"})

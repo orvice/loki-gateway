@@ -17,14 +17,25 @@ import (
 	"github.com/orvice/loki-gateway/internal/forwarder"
 	"github.com/orvice/loki-gateway/internal/metrics"
 	"github.com/orvice/loki-gateway/internal/routing"
+	"github.com/orvice/loki-gateway/internal/webhook"
 )
 
 var ErrInvalidPushPayload = errors.New("invalid loki push payload")
+
+// ErrWebhookUnavailable is returned, before anything is forwarded to Loki,
+// when streams selected for the webhook could not be durably queued.
+var ErrWebhookUnavailable = webhook.ErrUnavailable
+
+// WebhookCapturer durably queues the webhook-selected streams of a push.
+type WebhookCapturer interface {
+	Capture(body []byte, headers http.Header) error
+}
 
 type PushService struct {
 	cfg       config.LokiConfig
 	forwarder forwarder.Client
 	logger    *slog.Logger
+	webhook   WebhookCapturer
 }
 
 type pushRequest struct {
@@ -43,7 +54,23 @@ func NewPushService(cfg config.LokiConfig, f forwarder.Client, logger *slog.Logg
 	return &PushService{cfg: cfg, forwarder: f, logger: logger}
 }
 
+// WithWebhook enables webhook fan-out. Without it the service behaves exactly
+// as a plain Loki router.
+func (s *PushService) WithWebhook(w WebhookCapturer) *PushService {
+	s.webhook = w
+	return s
+}
+
 func (s *PushService) HandlePush(ctx context.Context, body []byte, headers http.Header) error {
+	// The webhook batch is committed before any Loki forwarding starts, so a
+	// refusal (queue full, disk error) leaves nothing half-delivered and the
+	// upstream retry of the whole push is safe.
+	if s.webhook != nil {
+		if err := s.webhook.Capture(body, headers); err != nil {
+			return err
+		}
+	}
+
 	decodeBody, decoded, err := decodePushBodyForRouting(body, headers)
 	if err != nil {
 		s.logger.Error("decode push body failed, fallback to default target", "encoding", headers.Get("Content-Encoding"), "error", err)

@@ -35,3 +35,98 @@ make build  # build binary to ./bin/loki-gateway
 - `GET /loki/api/v1/query_range`
 - `GET /loki/api/v1/labels`
 - `GET /loki/api/v1/label/{name}/values`
+
+## Webhook fan-out (V2Fly access logs to MU Server)
+
+Nodes keep writing V2Fly access logs to stdout and the existing Loki routing is
+unchanged. With `webhook.enabled: true` the gateway additionally selects
+streams by exact label match and delivers them to the MU Server, which owns
+parsing, node/user attribution and ClickHouse writes.
+
+```yaml
+webhook:
+  enabled: true
+  url: "https://mu-api.example.com/internal/v1/loki/v2fly"
+  bearer_token_env: "MU_ACCESS_WEBHOOK_TOKEN"   # token comes from the environment
+  match:                                         # all entries must match
+    service: "v2ray"                             # example; use the real push labels
+  node_label: "node_id"                          # example; label that maps to a MU node
+  timeout_ms: 5000
+  queue:
+    path: "/var/lib/loki-gateway/webhook.db"     # persistent volume, single instance
+    max_pending_bytes: 268435456
+```
+
+Omitting `webhook` or setting `enabled: false` keeps today's behaviour exactly;
+no token or queue file is needed. The example labels are not production
+defaults: confirm them against a real (redacted) node push before enabling.
+
+### Request contract
+
+`POST <webhook.url>` with `Content-Type: application/json`,
+`Authorization: Bearer <token>` and `Idempotency-Key: <delivery id>`. The body
+is Loki JSON push shape, one batch per inbound push containing every matched
+stream (possibly several nodes):
+
+```json
+{"streams":[{"stream":{"service":"v2ray","node_id":"n1"},"values":[["1700000000123456789","<log line>"]]}]}
+```
+
+Labels, nanosecond timestamps and lines are passed through unchanged (a third
+structured-metadata element is kept when present). The receiver must persist
+the whole batch before answering `2xx`, and must answer `2xx` for a delivery ID
+it has already applied. The gateway assigns the ID when the batch is first
+queued and reuses it for every retry, including after a restart. Idempotency
+covers webhook redelivery only: if the log collector re-sends the same data as a
+new push, the gateway cannot recognise it.
+
+### Inbound encodings
+
+Webhook selection understands Loki JSON (optionally gzip) and the
+Snappy-compressed protobuf sent by Promtail / Grafana Alloy
+(`Content-Type: application/x-protobuf`), which is converted to the JSON above.
+Loki forwarding is not affected by this: bodies are routed exactly as before
+(including the raw default-target fallback for non-JSON bodies). A body the
+webhook path cannot decode (unsupported `Content-Encoding`, corrupt data) is
+logged and counted in `webhook_decode_errors_total{reason}` and is not
+evaluated for webhook delivery.
+
+### Delivery and failure handling
+
+| Situation | Behaviour |
+| --- | --- |
+| No stream matches / feature off | Normal Loki routing only. |
+| Matched and queued durably | Loki forwarding proceeds, push returns `204`; delivery runs in the background. |
+| Receiver `2xx` | Batch acknowledged and removed. |
+| Timeout, network error, `408`, `429`, `5xx` | Retried with exponential backoff (default 1s doubling to 5m, `Retry-After` honoured), same ID and payload. A backed-off batch does not block later ones. |
+| Other `4xx` (and `3xx`; redirects are not followed) | Batch parked in the failed bucket, delivery continues with the next batch. |
+| Queue full or disk write error | The whole matching push gets `503` + `Retry-After` **before** anything is forwarded to Loki, so the upstream retry is safe. Pushes without matching streams are unaffected. |
+
+Because backpressure on `503` depends on the sender retrying, make sure the log
+collector retries `503` for the gateway endpoint.
+
+### Operations
+
+- Run a single gateway instance with the queue on a persistent volume
+  (`/var/lib/loki-gateway`). The bbolt file is locked by the running process.
+- Size `max_pending_bytes` for the longest receiver outage you want to absorb
+  (payload bytes, not file size; the file does not shrink after a backlog).
+- A wrong token yields `401` and parks every batch. The failed bucket is capped
+  by `queue.max_failed_bytes` (default = `max_pending_bytes`), oldest evicted
+  first (`webhook_failed_evicted_total`). Alert on `webhook_failed_batches > 0`.
+- Inspect and redeliver rejected batches with the gateway **stopped**:
+
+  ```bash
+  loki-gateway webhook-queue failed  /var/lib/loki-gateway/webhook.db
+  loki-gateway webhook-queue requeue /var/lib/loki-gateway/webhook.db
+  ```
+
+  Requeued batches keep their original delivery ID.
+
+Metrics (Prometheus): `webhook_pending_batches`, `webhook_pending_bytes`,
+`webhook_enqueued_batches_total`, `webhook_delivery_success_total`,
+`webhook_delivery_retry_total{reason}`, `webhook_delivery_rejected_total{status}`,
+`webhook_failed_batches`, `webhook_failed_bytes`, `webhook_failed_evicted_total`,
+`webhook_queue_full_total`, `webhook_persist_errors_total`,
+`webhook_decode_errors_total{reason}`, `webhook_streams_missing_node_label_total`,
+`webhook_delivery_latency_seconds`.

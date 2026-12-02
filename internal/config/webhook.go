@@ -1,0 +1,124 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+)
+
+const (
+	defaultWebhookTimeoutMS       = 5000
+	defaultWebhookMaxPendingBytes = 256 << 20 // 256 MiB
+	defaultWebhookRetryInitialMS  = 1000
+	defaultWebhookRetryMaxMS      = 5 * 60 * 1000
+)
+
+// WebhookConfig describes the optional fan-out of selected Loki streams to an
+// HTTP webhook (the MU Server). When Enabled is false nothing else is read or
+// validated and the gateway behaves exactly as without the feature.
+type WebhookConfig struct {
+	Enabled        bool              `yaml:"enabled"`
+	URL            string            `yaml:"url"`
+	BearerTokenEnv string            `yaml:"bearer_token_env"`
+	Match          map[string]string `yaml:"match"`
+	NodeLabel      string            `yaml:"node_label"`
+	TimeoutMS      int               `yaml:"timeout_ms"`
+	Queue          WebhookQueue      `yaml:"queue"`
+	Retry          WebhookRetry      `yaml:"retry"`
+
+	// BearerToken is resolved from BearerTokenEnv by Validate. It is never read
+	// from YAML so that the secret stays in the environment.
+	BearerToken string `yaml:"-"`
+}
+
+type WebhookQueue struct {
+	Path            string `yaml:"path"`
+	MaxPendingBytes int64  `yaml:"max_pending_bytes"`
+	// MaxFailedBytes bounds the payloads retained after a permanent rejection.
+	// Defaults to MaxPendingBytes. The oldest failed batches are evicted first.
+	MaxFailedBytes int64 `yaml:"max_failed_bytes"`
+}
+
+type WebhookRetry struct {
+	InitialBackoffMS int `yaml:"initial_backoff_ms"`
+	MaxBackoffMS     int `yaml:"max_backoff_ms"`
+}
+
+// Validate checks the webhook section and fills defaults. It is a no-op when
+// the webhook is disabled.
+func (c *WebhookConfig) Validate() error {
+	if c == nil || !c.Enabled {
+		return nil
+	}
+
+	if strings.TrimSpace(c.URL) == "" {
+		return fmt.Errorf("webhook.url is required")
+	}
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return fmt.Errorf("webhook.url is invalid: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("webhook.url must be an absolute http(s) URL")
+	}
+
+	if len(c.Match) == 0 {
+		return fmt.Errorf("webhook.match must contain at least one label")
+	}
+	for k := range c.Match {
+		if k == "" {
+			return fmt.Errorf("webhook.match contains empty label name")
+		}
+	}
+
+	if strings.TrimSpace(c.NodeLabel) == "" {
+		return fmt.Errorf("webhook.node_label is required")
+	}
+
+	if c.BearerTokenEnv == "" {
+		return fmt.Errorf("webhook.bearer_token_env is required")
+	}
+	c.BearerToken = os.Getenv(c.BearerTokenEnv)
+	if c.BearerToken == "" {
+		return fmt.Errorf("webhook.bearer_token_env: environment variable %s is empty or unset", c.BearerTokenEnv)
+	}
+
+	if c.TimeoutMS < 0 {
+		return fmt.Errorf("webhook.timeout_ms must not be negative")
+	}
+	if c.TimeoutMS == 0 {
+		c.TimeoutMS = defaultWebhookTimeoutMS
+	}
+
+	if strings.TrimSpace(c.Queue.Path) == "" {
+		return fmt.Errorf("webhook.queue.path is required")
+	}
+	if c.Queue.MaxPendingBytes < 0 {
+		return fmt.Errorf("webhook.queue.max_pending_bytes must not be negative")
+	}
+	if c.Queue.MaxPendingBytes == 0 {
+		c.Queue.MaxPendingBytes = defaultWebhookMaxPendingBytes
+	}
+	if c.Queue.MaxFailedBytes < 0 {
+		return fmt.Errorf("webhook.queue.max_failed_bytes must not be negative")
+	}
+	if c.Queue.MaxFailedBytes == 0 {
+		c.Queue.MaxFailedBytes = c.Queue.MaxPendingBytes
+	}
+
+	if c.Retry.InitialBackoffMS < 0 || c.Retry.MaxBackoffMS < 0 {
+		return fmt.Errorf("webhook.retry backoff values must not be negative")
+	}
+	if c.Retry.InitialBackoffMS == 0 {
+		c.Retry.InitialBackoffMS = defaultWebhookRetryInitialMS
+	}
+	if c.Retry.MaxBackoffMS == 0 {
+		c.Retry.MaxBackoffMS = defaultWebhookRetryMaxMS
+	}
+	if c.Retry.MaxBackoffMS < c.Retry.InitialBackoffMS {
+		return fmt.Errorf("webhook.retry.max_backoff_ms must be >= initial_backoff_ms")
+	}
+
+	return nil
+}
