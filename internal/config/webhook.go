@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultWebhookTimeoutMS       = 5000
-	defaultWebhookMaxPendingBytes = 256 << 20 // 256 MiB
+	DefaultWebhookMaxPendingBytes = 256 << 20 // 256 MiB
 	defaultWebhookRetryInitialMS  = 1000
 	defaultWebhookRetryMaxMS      = 5 * 60 * 1000
 )
@@ -35,8 +35,10 @@ type WebhookConfig struct {
 type WebhookQueue struct {
 	Path            string `yaml:"path"`
 	MaxPendingBytes int64  `yaml:"max_pending_bytes"`
-	// MaxFailedBytes bounds the payloads retained after a permanent rejection.
-	// Defaults to MaxPendingBytes. The oldest failed batches are evicted first.
+	// MaxFailedBytes is the byte budget for batches the receiver permanently
+	// rejected. Defaults to MaxPendingBytes. Failed batches are never evicted:
+	// once the budget is used up, matching pushes are refused with 503 until an
+	// operator replays or clears them.
 	MaxFailedBytes int64 `yaml:"max_failed_bytes"`
 }
 
@@ -98,7 +100,7 @@ func (c *WebhookConfig) Validate() error {
 		return fmt.Errorf("webhook.queue.max_pending_bytes must not be negative")
 	}
 	if c.Queue.MaxPendingBytes == 0 {
-		c.Queue.MaxPendingBytes = defaultWebhookMaxPendingBytes
+		c.Queue.MaxPendingBytes = DefaultWebhookMaxPendingBytes
 	}
 	if c.Queue.MaxFailedBytes < 0 {
 		return fmt.Errorf("webhook.queue.max_failed_bytes must not be negative")

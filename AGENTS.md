@@ -27,6 +27,9 @@ Request → HTTP Handler → Service (routing) → Forwarder → Loki targets
 ## Critical Patterns
 
 - **Webhook commits before Loki forwarding**: `PushService.HandlePush` calls `webhook.Capture` first; if matched streams cannot be queued it returns `ErrWebhookUnavailable` (HTTP 503) before any Loki forward. The Loki path itself is unchanged and the webhook path never alters it.
+- **Failed (rejected) batches are never evicted**: they were already acked upstream. Capacity is enforced by refusing new batches in `Queue.Enqueue` (`ErrFailedFull` / `ErrQueueFull` -> 503), and `Requeue` honours the pending budget.
+- **Node label isolation**: matched streams without a non-empty `node_label` are left out of the webhook batch (the receiver rejects whole batches) but still go to Loki.
+- **Decode limit**: a compressed push that expands past 128 MiB makes `Capture` return `ErrPayloadTooLarge` (HTTP 413) before any Loki forward.
 - **Delivery ID** (`Idempotency-Key`) is generated once at enqueue and stored with the payload; never regenerate it on retry.
 
 - **Async push forwarding**: Uses `context.WithoutCancel(ctx)` in [`internal/service/push.go:62`](internal/service/push.go:62) to allow goroutines to complete even if request context is cancelled

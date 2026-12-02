@@ -19,7 +19,8 @@ var (
 	webhookPersistErrors  prometheus.Counter
 	webhookDecodeErrors   *prometheus.CounterVec
 	webhookMissingNode    prometheus.Counter
-	webhookFailedEvicted  prometheus.Counter
+	webhookTooLarge       prometheus.Counter
+	webhookFailedFull     prometheus.Counter
 	webhookPendingBatches prometheus.Gauge
 	webhookPendingBytes   prometheus.Gauge
 	webhookFailedBatches  prometheus.Gauge
@@ -62,11 +63,15 @@ func initWebhookMetrics() {
 	}, []string{"reason"})
 	webhookMissingNode = registerCounter(prometheus.CounterOpts{
 		Name: "webhook_streams_missing_node_label_total",
-		Help: "Matched streams that lack the configured node label.",
+		Help: "Matched streams left out of the webhook batch because they lack a non-empty node label (the original push still goes to Loki).",
 	})
-	webhookFailedEvicted = registerCounter(prometheus.CounterOpts{
-		Name: "webhook_failed_evicted_total",
-		Help: "Permanently rejected batches evicted because the failed bucket exceeded its size cap.",
+	webhookFailedFull = registerCounter(prometheus.CounterOpts{
+		Name: "webhook_failed_full_total",
+		Help: "Pushes refused with 503 because retained permanently rejected batches filled their byte budget.",
+	})
+	webhookTooLarge = registerCounter(prometheus.CounterOpts{
+		Name: "webhook_payload_too_large_total",
+		Help: "Pushes refused with 413 because their decompressed body exceeds the webhook decode limit.",
 	})
 	webhookPendingBatches = registerGauge(prometheus.GaugeOpts{
 		Name: "webhook_pending_batches",
@@ -168,9 +173,14 @@ func WebhookMissingNodeLabel() {
 	webhookMissingNode.Inc()
 }
 
-func WebhookFailedEvicted(n int) {
+func WebhookFailedFull() {
 	webhookOnce.Do(initWebhookMetrics)
-	webhookFailedEvicted.Add(float64(n))
+	webhookFailedFull.Inc()
+}
+
+func WebhookPayloadTooLarge() {
+	webhookOnce.Do(initWebhookMetrics)
+	webhookTooLarge.Inc()
 }
 
 func WebhookQueueGauges(pendingBatches int, pendingBytes int64, failedBatches int, failedBytes int64) {

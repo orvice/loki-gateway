@@ -40,7 +40,7 @@ webhook:
   queue:
     path: "/var/lib/loki-gateway/webhook.db"   # put on a persistent volume
     max_pending_bytes: 268435456               # 256 MiB of undelivered payload
-    # max_failed_bytes: 268435456              # cap for rejected batches kept for inspection
+    # max_failed_bytes: 268435456              # budget for rejected batches (never evicted; 503 when used up)
   # retry:
   #   initial_backoff_ms: 1000
   #   max_backoff_ms: 300000

@@ -327,3 +327,95 @@ func TestBackoffSchedule(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"", 0},
+		{"30", 30 * time.Second},
+		{" 5 ", 5 * time.Second},
+		{"0", 0},
+		{"-4", 0},
+		{"soon", 0},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
+		{now.Add(-time.Minute).Format(http.TimeFormat), 0},
+		{"99999999999999999", maxRetryAfter},  // no overflow
+		{"Sunday, 06-Nov-94 08:49:37 GMT", 0}, // obsolete RFC 850 format, in the past
+	}
+	for _, tc := range cases {
+		if got := parseRetryAfter(tc.in, now); got != tc.want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRetryAfterIsAFloorNotCappedByMaxBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	d := NewDeliverer(nil, config.WebhookConfig{
+		TimeoutMS: 1000,
+		Retry:     config.WebhookRetry{InitialBackoffMS: 10, MaxBackoffMS: 20},
+	}, nil)
+	d.now = func() time.Time { return now }
+
+	d.scheduleRetry(1, "503", 5*time.Minute) // far above max_backoff_ms
+	if got := d.retry[1].next; got.Before(now.Add(5 * time.Minute)) {
+		t.Fatalf("retry scheduled at +%v, earlier than the receiver's 5m", got.Sub(now))
+	}
+	// Retry-After shorter than the backoff does not shorten the backoff.
+	d.scheduleRetry(2, "503", time.Millisecond)
+	if got := d.retry[2].next; got != now.Add(10*time.Millisecond) {
+		t.Fatalf("backoff shortened: +%v", got.Sub(now))
+	}
+}
+
+func retryAfterRoundTrip(t *testing.T, header func(first time.Time) string, notBefore func(first time.Time) time.Time) {
+	t.Helper()
+	var times []time.Time
+	mu := newMUMock(t, func(m *muMock, w http.ResponseWriter, _ *http.Request, rec received) {
+		m.mu.Lock()
+		times = append(times, time.Now())
+		n := len(times)
+		first := times[0]
+		m.mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", header(first))
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		m.apply(rec)
+		w.WriteHeader(http.StatusOK)
+	})
+	q, _ := openTestQueue(t, 1<<20, 1<<20)
+	q.Enqueue([]byte(`{"streams":[]}`))
+	cfg := testWebhookCfg(mu.srv.URL) // max backoff 20ms: far below the requested wait
+	startDeliverer(t, q, cfg)
+
+	eventually(t, "delivered after Retry-After", func() bool { return pendingCount(q) == 0 })
+	mu.mu.Lock()
+	defer mu.mu.Unlock()
+	if len(times) != 2 {
+		t.Fatalf("want 2 attempts, got %d", len(times))
+	}
+	if limit := notBefore(times[0]); times[1].Before(limit) {
+		t.Fatalf("retried %v before the receiver allowed", limit.Sub(times[1]))
+	}
+}
+
+func TestRetryAfterSecondsDelaysRetry(t *testing.T) {
+	retryAfterRoundTrip(t,
+		func(time.Time) string { return "1" },
+		func(first time.Time) time.Time { return first.Add(time.Second) })
+}
+
+func TestRetryAfterHTTPDateDelaysRetry(t *testing.T) {
+	var target time.Time
+	retryAfterRoundTrip(t,
+		func(first time.Time) string {
+			target = first.Add(1500 * time.Millisecond).UTC().Truncate(time.Second) // dates have 1s resolution
+			return target.Format(http.TimeFormat)
+		},
+		func(time.Time) time.Time { return target })
+}

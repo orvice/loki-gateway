@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/orvice/loki-gateway/internal/config"
@@ -165,9 +166,8 @@ func (d *Deliverer) scheduleRetry(seq uint64, reason string, retryAfter time.Dur
 	}
 	st.attempts++
 	wait := d.backoff(st.attempts)
-	if retryAfter > wait {
-		wait = min(retryAfter, time.Duration(d.cfg.Retry.MaxBackoffMS)*time.Millisecond)
-	}
+	// The receiver's Retry-After is a floor, never shortened to max_backoff_ms.
+	wait = max(wait, retryAfter)
 	st.next = d.now().Add(wait)
 	metrics.WebhookRetry(reason)
 }
@@ -200,11 +200,34 @@ func (d *Deliverer) post(ctx context.Context, rec Record) (int, time.Duration, e
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 
-	var retryAfter time.Duration
-	if s := resp.Header.Get("Retry-After"); s != "" {
-		if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-			retryAfter = time.Duration(secs) * time.Second
+	return resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After"), d.now()), nil
+}
+
+// maxRetryAfter bounds a receiver-supplied delay only to avoid duration
+// overflow; it is far beyond any realistic request.
+const maxRetryAfter = 365 * 24 * time.Hour
+
+// parseRetryAfter reads a Retry-After header, which is either a number of
+// seconds or an HTTP date. It returns how long from now the receiver asked us
+// to wait, or 0 when the header is absent, malformed or already in the past.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if wait := t.Sub(now); wait > 0 {
+			return min(wait, maxRetryAfter)
 		}
 	}
-	return resp.StatusCode, retryAfter, nil
+	return 0
 }

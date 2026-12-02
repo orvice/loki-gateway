@@ -17,6 +17,10 @@ import (
 var (
 	// ErrQueueFull means the pending byte budget is exhausted.
 	ErrQueueFull = errors.New("webhook queue full")
+	// ErrFailedFull means permanently rejected batches have used up their
+	// byte budget. They are never discarded, so new batches are refused until
+	// an operator replays or clears them.
+	ErrFailedFull = errors.New("webhook failed bucket full")
 	// ErrPersist means the batch could not be written to disk.
 	ErrPersist = errors.New("webhook queue persist failed")
 
@@ -127,6 +131,9 @@ func (q *Queue) Enqueue(payload []byte) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.failedBytes >= q.maxFailedBytes {
+		return "", ErrFailedFull
+	}
 	if q.pendingBytes+int64(len(payload)) > q.maxPendingBytes {
 		return "", ErrQueueFull
 	}
@@ -211,14 +218,16 @@ func (q *Queue) Ack(seq uint64) error {
 }
 
 // Fail parks a record that the receiver permanently rejected. The record is
-// kept intact (same ID and payload) in the failed bucket. The oldest failed
-// records are evicted when the failed bucket exceeds its cap.
+// kept intact (same ID and payload) in the failed bucket and is never evicted:
+// the sender was already told the push succeeded, so these batches are only
+// ever removed by an operator. The failed budget is enforced by refusing new
+// batches in Enqueue, not by dropping old ones; it can be exceeded by at most
+// the batches that were already pending.
 func (q *Queue) Fail(seq uint64, status int, reason string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	var moved, evictedBytes int64
-	var evictedCount int
+	var moved int64
 	found := false
 	err := q.db.Update(func(tx *bolt.Tx) error {
 		pending, failed := tx.Bucket(bucketPending), tx.Bucket(bucketFailed)
@@ -249,40 +258,18 @@ func (q *Queue) Fail(seq uint64, status int, reason string) error {
 		}
 		moved = int64(len(payload))
 		found = true
-
-		// Evict oldest failed records beyond the cap, but always keep the
-		// newest one so the most recent rejection stays inspectable.
-		count, bytes := q.failedCount+1, q.failedBytes+moved
-		c := failed.Cursor()
-		for k, fv := c.First(); k != nil && bytes > q.maxFailedBytes && count > 1; k, fv = c.First() {
-			_, p, err := decodeRecord(fv)
-			if err != nil {
-				return err
-			}
-			if err := c.Delete(); err != nil {
-				return err
-			}
-			bytes -= int64(len(p))
-			count--
-			evictedCount++
-			evictedBytes += int64(len(p))
-		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-
 	if !found {
 		return nil
 	}
 	q.pendingCount = max(q.pendingCount-1, 0)
 	q.pendingBytes = max(q.pendingBytes-moved, 0)
-	q.failedCount += 1 - evictedCount
-	q.failedBytes += moved - evictedBytes
-	if evictedCount > 0 {
-		metrics.WebhookFailedEvicted(evictedCount)
-	}
+	q.failedCount++
+	q.failedBytes += moved
 	q.publishGauges()
 	return nil
 }
@@ -310,22 +297,39 @@ func (q *Queue) Failed() ([]Record, error) {
 	return out, err
 }
 
-// Requeue moves every failed record back to the end of the pending queue,
-// keeping its delivery ID, and returns how many were moved. The pending byte
-// budget is not enforced here so an operator can always redeliver.
-func (q *Queue) Requeue() (int, error) {
+// Requeue moves failed records back to the end of the pending queue, oldest
+// first, keeping their delivery IDs. Only as many as fit in the remaining
+// pending byte budget are moved; the rest stay in the failed bucket untouched.
+// It returns how many were moved and how many remain failed.
+func (q *Queue) Requeue() (moved, remaining int, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	moved := 0
-	var bytes int64
-	err := q.db.Update(func(tx *bolt.Tx) error {
+	var movedBytes int64
+	err = q.db.Update(func(tx *bolt.Tx) error {
 		pending, failed := tx.Bucket(bucketPending), tx.Bucket(bucketFailed)
-		c := failed.Cursor()
-		for k, v := c.First(); k != nil; k, v = c.First() {
-			h, payload, err := decodeRecord(v)
+
+		// Collect first: deleting while iterating a bbolt cursor skips keys.
+		type item struct {
+			key, val []byte
+		}
+		var items []item
+		if err := failed.ForEach(func(k, v []byte) error {
+			items = append(items, item{append([]byte(nil), k...), append([]byte(nil), v...)})
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		budget := q.maxPendingBytes - q.pendingBytes
+		for _, it := range items {
+			h, payload, err := decodeRecord(it.val)
 			if err != nil {
 				return err
+			}
+			size := int64(len(payload))
+			if size > budget {
+				continue
 			}
 			h.FailedMS, h.Status, h.LastError = 0, 0, ""
 			nv, err := encodeRecord(h, payload)
@@ -339,26 +343,28 @@ func (q *Queue) Requeue() (int, error) {
 			if err := pending.Put(seqKey(seq), nv); err != nil {
 				return err
 			}
-			if err := c.Delete(); err != nil {
+			if err := failed.Delete(it.key); err != nil {
 				return err
 			}
+			budget -= size
+			movedBytes += size
 			moved++
-			bytes += int64(len(payload))
 		}
+		remaining = len(items) - moved
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	q.pendingCount += moved
-	q.pendingBytes += bytes
+	q.pendingBytes += movedBytes
 	q.failedCount = max(q.failedCount-moved, 0)
-	q.failedBytes = max(q.failedBytes-bytes, 0)
+	q.failedBytes = max(q.failedBytes-movedBytes, 0)
 	q.publishGauges()
 	if moved > 0 {
 		q.signal()
 	}
-	return moved, nil
+	return moved, remaining, nil
 }
 
 func (q *Queue) signal() {

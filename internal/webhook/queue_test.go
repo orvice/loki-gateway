@@ -126,9 +126,9 @@ func TestQueueFailKeepsRecordAndRequeueKeepsID(t *testing.T) {
 		t.Fatalf("failed bucket: %+v %v", failed, err)
 	}
 
-	n, err := q.Requeue()
-	if err != nil || n != 1 {
-		t.Fatalf("requeue: %d %v", n, err)
+	n, rem, err := q.Requeue()
+	if err != nil || n != 1 || rem != 0 {
+		t.Fatalf("requeue: %d %d %v", n, rem, err)
 	}
 	rec, found, _ := q.First(all)
 	if !found || rec.ID != id {
@@ -136,22 +136,92 @@ func TestQueueFailKeepsRecordAndRequeueKeepsID(t *testing.T) {
 	}
 }
 
-func TestQueueFailedBucketEvictsOldest(t *testing.T) {
-	q, _ := openTestQueue(t, 1<<20, 10)
-	for _, p := range []string{"aaaaaa", "bbbbbb", "cccccc"} {
-		if _, err := q.Enqueue([]byte(p)); err != nil {
-			t.Fatal(err)
-		}
-		rec, _, _ := q.First(all)
-		if err := q.Fail(rec.Seq, 422, "x"); err != nil {
-			t.Fatal(err)
-		}
+func failOne(t *testing.T, q *Queue, payload string) string {
+	t.Helper()
+	id, err := q.Enqueue([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, found, _ := q.First(all)
+	if !found || rec.ID != id {
+		t.Fatalf("unexpected head: %+v", rec)
+	}
+	if err := q.Fail(rec.Seq, 401, "x"); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestQueueNeverEvictsFailedBatchesAndRefusesNewOnes(t *testing.T) {
+	q, _ := openTestQueue(t, 1<<20, 10) // failed budget: 10 bytes
+	id1 := failOne(t, q, "aaaaaa")
+	id2 := failOne(t, q, "bbbbbb") // allowed: budget was not yet exhausted, kept even though total is now 12 > 10
+
+	failed, _ := q.Failed()
+	if len(failed) != 2 || failed[0].ID != id1 || failed[1].ID != id2 {
+		t.Fatalf("accepted batches must all be retained, got %+v", failed)
+	}
+
+	// Budget exhausted: new batches are refused, nothing is dropped to make room.
+	if _, err := q.Enqueue([]byte("c")); !errors.Is(err, ErrFailedFull) {
+		t.Fatalf("want ErrFailedFull, got %v", err)
+	}
+	if failed, _ := q.Failed(); len(failed) != 2 {
+		t.Fatalf("refusal must not drop failed batches: %d", len(failed))
+	}
+	if n, _, fn, fb := q.Stats(); n != 0 || fn != 2 || fb != 12 {
+		t.Fatalf("stats: pending=%d failed=%d bytes=%d", n, fn, fb)
+	}
+}
+
+func TestQueueFailedBatchesSurviveReopen(t *testing.T) {
+	q, path := openTestQueue(t, 1<<20, 1<<20)
+	id := failOne(t, q, "payload")
+	_ = q.Close()
+	q2, err := OpenQueue(path, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q2.Close()
+	failed, _ := q2.Failed()
+	if len(failed) != 1 || failed[0].ID != id {
+		t.Fatalf("failed batch lost across restart: %+v", failed)
+	}
+}
+
+func TestQueueRequeueRespectsPendingBudgetAndKeepsRest(t *testing.T) {
+	q, _ := openTestQueue(t, 12, 1<<20)
+	id1 := failOne(t, q, "aaaaaa")                          // 6
+	id2 := failOne(t, q, "bbbbbb")                          // 6
+	id3 := failOne(t, q, "cccccc")                          // 6
+	if _, err := q.Enqueue([]byte("ddddddd")); err != nil { // 7 pending -> 5 of 12 free
+		t.Fatal(err)
+	}
+
+	moved, remaining, err := q.Requeue()
+	if err != nil || moved != 0 || remaining != 3 {
+		// 5 bytes free, nothing of size 6 fits
+		t.Fatalf("requeue with no room: moved=%d remaining=%d err=%v", moved, remaining, err)
+	}
+
+	rec, _, _ := q.First(all)
+	_ = q.Ack(rec.Seq) // pending now empty: budget 12 fits two 6-byte batches
+	moved, remaining, err = q.Requeue()
+	if err != nil || moved != 2 || remaining != 1 {
+		t.Fatalf("requeue: moved=%d remaining=%d err=%v", moved, remaining, err)
+	}
+	if n, b, fn, _ := q.Stats(); n != 2 || b != 12 || fn != 1 {
+		t.Fatalf("stats after requeue: pending=%d bytes=%d failed=%d", n, b, fn)
+	}
+
+	// Oldest first, original IDs; the one that did not fit stays failed, intact.
+	r1, _, _ := q.First(all)
+	if r1.ID != id1 {
+		t.Fatalf("oldest not requeued first: %s", r1.ID)
 	}
 	failed, _ := q.Failed()
-	if len(failed) != 1 || string(failed[0].Payload) != "cccccc" {
-		t.Fatalf("expected only newest retained, got %d", len(failed))
+	if len(failed) != 1 || failed[0].ID != id3 || string(failed[0].Payload) != "cccccc" || failed[0].Status != 401 {
+		t.Fatalf("remaining failed batch changed: %+v", failed)
 	}
-	if _, _, n, b := q.Stats(); n != 1 || b != 6 {
-		t.Fatalf("failed counters: %d %d", n, b)
-	}
+	_ = id2
 }

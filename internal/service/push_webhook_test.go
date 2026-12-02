@@ -51,6 +51,11 @@ func (r *muReceiver) posts() []webhookPost {
 
 func newDispatcher(t *testing.T, url string, maxPending int64) *webhook.Dispatcher {
 	t.Helper()
+	return newDispatcherWith(t, url, maxPending, nil)
+}
+
+func newDispatcherWith(t *testing.T, url string, maxPending int64, mutate func(*config.WebhookConfig)) *webhook.Dispatcher {
+	t.Helper()
 	cfg := config.WebhookConfig{
 		Enabled:     true,
 		URL:         url,
@@ -64,6 +69,9 @@ func newDispatcher(t *testing.T, url string, maxPending int64) *webhook.Dispatch
 			MaxFailedBytes:  1 << 20,
 		},
 		Retry: config.WebhookRetry{InitialBackoffMS: 1, MaxBackoffMS: 10},
+	}
+	if mutate != nil {
+		mutate(&cfg)
 	}
 	d, err := webhook.New(cfg, nil)
 	if err != nil {
@@ -259,4 +267,169 @@ func TestWebhookUndecodableBodyStillFallsBackToLoki(t *testing.T) {
 
 func isWebhookUnavailable(err error) bool {
 	return err != nil && errors.Is(err, ErrWebhookUnavailable)
+}
+
+// strictReceiver mimics the KON-179 contract: the whole batch is validated and
+// a single stream that cannot be mapped to a node gets the batch a 400.
+func newStrictReceiver(t *testing.T) (*muReceiver, func() []int) {
+	r := &muReceiver{}
+	var statuses []int
+	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		var body webhook.PushRequest
+		status := http.StatusOK
+		if err := json.Unmarshal(b, &body); err != nil {
+			status = http.StatusBadRequest
+		}
+		for _, s := range body.Streams {
+			if s.Stream["node_id"] == "" {
+				status = http.StatusBadRequest
+			}
+		}
+		r.mu.Lock()
+		r.got = append(r.got, webhookPost{id: req.Header.Get("Idempotency-Key"), body: b})
+		statuses = append(statuses, status)
+		r.mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(r.srv.Close)
+	return r, func() []int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return append([]int(nil), statuses...)
+	}
+}
+
+func TestWebhookIsolatesStreamsWithoutNodeLabel(t *testing.T) {
+	mu, statuses := newStrictReceiver(t)
+	d := newDispatcher(t, mu.srv.URL, 1<<20)
+	fwd := &pushForwarderMock{ch: make(chan struct{}, 4)}
+	svc := NewPushService(webhookTestLokiCfg(), fwd, nil).WithWebhook(d)
+
+	// Both streams match the webhook filter and the staging rule; only the
+	// first can be mapped to a node.
+	body := `{"streams":[` +
+		`{"stream":{"service":"v2ray","node_id":"n1","env":"staging"},"values":[["1","valid"]]},` +
+		`{"stream":{"service":"v2ray","env":"staging"},"values":[["2","no node"]]},` +
+		`{"stream":{"service":"v2ray","node_id":"","env":"staging"},"values":[["3","empty node"]]}]}`
+	if err := svc.HandlePush(context.Background(), []byte(body), http.Header{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The original push is routed to Loki exactly as before: all three streams.
+	waitCalls(t, fwd.ch, 1)
+	calls := fwd.snapshot()
+	if len(calls) != 1 || calls[0].target != "loki-b" {
+		t.Fatalf("loki routing changed: %+v", calls)
+	}
+	var lokiReq pushRequest
+	if err := json.Unmarshal(calls[0].body, &lokiReq); err != nil || len(lokiReq.Streams) != 3 {
+		t.Fatalf("Loki must still receive all 3 streams: %s (%v)", calls[0].body, err)
+	}
+
+	// The webhook batch carries only the mappable stream and is accepted.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(statuses()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := statuses(); len(got) != 1 || got[0] != http.StatusOK {
+		t.Fatalf("receiver statuses: %v (valid stream must not be rejected with the invalid ones)", got)
+	}
+	var sent webhook.PushRequest
+	if err := json.Unmarshal(mu.posts()[0].body, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent.Streams) != 1 || sent.Streams[0].Stream["node_id"] != "n1" {
+		t.Fatalf("webhook batch: %s", mu.posts()[0].body)
+	}
+	if _, _, failed, _ := d.Stats(); failed != 0 {
+		t.Fatalf("valid streams ended up in the failed bucket")
+	}
+}
+
+func TestWebhookPushWithOnlyUnmappableStreamsSendsNothing(t *testing.T) {
+	mu, statuses := newStrictReceiver(t)
+	fwd := &pushForwarderMock{ch: make(chan struct{}, 1)}
+	svc := NewPushService(webhookTestLokiCfg(), fwd, nil).WithWebhook(newDispatcher(t, mu.srv.URL, 1<<20))
+
+	body := `{"streams":[{"stream":{"service":"v2ray"},"values":[["1","no node"]]}]}`
+	if err := svc.HandlePush(context.Background(), []byte(body), http.Header{}); err != nil {
+		t.Fatalf("unmappable streams must not fail the push: %v", err)
+	}
+	waitCalls(t, fwd.ch, 1)
+	time.Sleep(50 * time.Millisecond)
+	if n := len(statuses()); n != 0 {
+		t.Fatalf("nothing should be sent to the webhook, got %d requests", n)
+	}
+}
+
+func TestWebhookFailedBucketFullRefusesNewPushAndKeepsRejected(t *testing.T) {
+	// Receiver with a wrong-token style permanent rejection.
+	var mu sync.Mutex
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	d := newDispatcherWith(t, srv.URL, 1<<20, func(c *config.WebhookConfig) { c.Queue.MaxFailedBytes = 1 })
+	fwd := &pushForwarderMock{ch: make(chan struct{}, 4)}
+	svc := NewPushService(webhookTestLokiCfg(), fwd, nil).WithWebhook(d)
+
+	// First push is accepted (204) and later permanently rejected by the receiver.
+	if err := svc.HandlePush(context.Background(), []byte(mixedPush), http.Header{}); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, fwd.ch, 2)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, failed, _ := d.Stats(); failed == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, _, failed, _ := d.Stats(); failed != 1 {
+		t.Fatalf("rejected batch not parked")
+	}
+
+	// The failed budget is now exhausted: the next matching push is refused
+	// before Loki sees it, and the already accepted batch is untouched.
+	err := svc.HandlePush(context.Background(), []byte(mixedPush), http.Header{})
+	if !isWebhookUnavailable(err) {
+		t.Fatalf("want ErrWebhookUnavailable, got %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(fwd.snapshot()); n != 2 {
+		t.Fatalf("refused push reached Loki: %d forwards total", n)
+	}
+	if _, _, failed, _ := d.Stats(); failed != 1 {
+		t.Fatalf("accepted-but-rejected batch must be retained, failed=%d", failed)
+	}
+	// Non-matching pushes still flow.
+	other := []byte(`{"streams":[{"stream":{"service":"nginx"},"values":[["1","x"]]}]}`)
+	if err := svc.HandlePush(context.Background(), other, http.Header{}); err != nil {
+		t.Fatalf("non-matching push affected: %v", err)
+	}
+}
+
+type tooLargeCapturer struct{}
+
+func (tooLargeCapturer) Capture([]byte, http.Header) error { return webhook.ErrPayloadTooLarge }
+
+func TestWebhookPayloadTooLargeRefusesBeforeLoki(t *testing.T) {
+	fwd := &pushForwarderMock{ch: make(chan struct{}, 1)}
+	svc := NewPushService(webhookTestLokiCfg(), fwd, nil).WithWebhook(tooLargeCapturer{})
+
+	err := svc.HandlePush(context.Background(), []byte(mixedPush), http.Header{})
+	if !errors.Is(err, ErrWebhookPayloadTooLarge) {
+		t.Fatalf("want ErrWebhookPayloadTooLarge, got %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(fwd.snapshot()); n != 0 {
+		t.Fatalf("oversized push was forwarded to Loki %d times", n)
+	}
 }

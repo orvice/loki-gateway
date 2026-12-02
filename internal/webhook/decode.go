@@ -19,11 +19,15 @@ import (
 
 // maxDecodedBytes bounds decompressed push bodies so a tiny hostile payload
 // cannot exhaust memory in the webhook path.
-const maxDecodedBytes = 128 << 20
+var maxDecodedBytes = 128 << 20
+
+// errDecodedTooLarge marks a body whose decompressed size exceeds the limit.
+var errDecodedTooLarge = errors.New("decoded body too large")
 
 // Decode failure reasons, used as the metric label.
 const (
 	ReasonUnsupportedEncoding = "unsupported_encoding"
+	ReasonTooLarge            = "too_large"
 	ReasonGzip                = "gzip"
 	ReasonSnappy              = "snappy"
 	ReasonProtobuf            = "protobuf"
@@ -63,7 +67,7 @@ func Decode(body []byte, headers http.Header) (PushRequest, error) {
 	case "gzip":
 		decoded, err := gunzip(body)
 		if err != nil {
-			return PushRequest{}, &DecodeError{Reason: ReasonGzip, Err: err}
+			return PushRequest{}, &DecodeError{Reason: reasonFor(err, ReasonGzip), Err: err}
 		}
 		body = decoded
 	case "snappy":
@@ -76,7 +80,7 @@ func Decode(body []byte, headers http.Header) (PushRequest, error) {
 	if mediaType == "application/x-protobuf" || snappyEncoded {
 		decoded, err := snappyDecode(body)
 		if err != nil {
-			return PushRequest{}, &DecodeError{Reason: ReasonSnappy, Err: err}
+			return PushRequest{}, &DecodeError{Reason: reasonFor(err, ReasonSnappy), Err: err}
 		}
 		req, err := parseProtobufPush(decoded)
 		if err != nil {
@@ -95,18 +99,25 @@ func Decode(body []byte, headers http.Header) (PushRequest, error) {
 	return req, nil
 }
 
+func reasonFor(err error, fallback string) string {
+	if errors.Is(err, errDecodedTooLarge) {
+		return ReasonTooLarge
+	}
+	return fallback
+}
+
 func gunzip(body []byte) ([]byte, error) {
 	r, err := gzip.NewReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	decoded, err := io.ReadAll(io.LimitReader(r, maxDecodedBytes+1))
+	decoded, err := io.ReadAll(io.LimitReader(r, int64(maxDecodedBytes)+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(decoded) > maxDecodedBytes {
-		return nil, errors.New("decoded body too large")
+		return nil, errDecodedTooLarge
 	}
 	return decoded, nil
 }
@@ -117,7 +128,7 @@ func snappyDecode(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	if n > maxDecodedBytes {
-		return nil, errors.New("decoded body too large")
+		return nil, errDecodedTooLarge
 	}
 	return snappy.Decode(nil, body)
 }

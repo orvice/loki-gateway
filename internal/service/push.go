@@ -26,6 +26,10 @@ var ErrInvalidPushPayload = errors.New("invalid loki push payload")
 // when streams selected for the webhook could not be durably queued.
 var ErrWebhookUnavailable = webhook.ErrUnavailable
 
+// ErrWebhookPayloadTooLarge is returned, before anything is forwarded to
+// Loki, when a compressed push expands past the webhook decode limit.
+var ErrWebhookPayloadTooLarge = webhook.ErrPayloadTooLarge
+
 // WebhookCapturer durably queues the webhook-selected streams of a push.
 type WebhookCapturer interface {
 	Capture(body []byte, headers http.Header) error

@@ -20,6 +20,12 @@ import (
 // or disk failure). The caller must refuse the push so the sender retries.
 var ErrUnavailable = errors.New("webhook unavailable")
 
+// ErrPayloadTooLarge means a supported compressed body expands beyond the
+// decode limit, so the gateway cannot tell whether it holds webhook streams.
+// The caller must refuse the push (HTTP 413) rather than let it reach Loki
+// unobserved by the webhook.
+var ErrPayloadTooLarge = errors.New("push body too large to decode")
+
 type Dispatcher struct {
 	cfg    config.WebhookConfig
 	queue  *Queue
@@ -58,6 +64,11 @@ func New(cfg config.WebhookConfig, logger *slog.Logger) (*Dispatcher, error) {
 	return d, nil
 }
 
+// Stats reports queue occupancy (see Queue.Stats).
+func (d *Dispatcher) Stats() (pendingBatches int, pendingBytes int64, failedBatches int, failedBytes int64) {
+	return d.queue.Stats()
+}
+
 // Close stops delivery and releases the queue file.
 func (d *Dispatcher) Close() error {
 	d.cancel()
@@ -69,7 +80,8 @@ func (d *Dispatcher) Close() error {
 // the webhook filter, as one batch. It returns nil when nothing matched or the
 // body cannot be decoded (counted and logged; Loki forwarding is unaffected).
 // It returns an error wrapping ErrUnavailable when matched streams could not
-// be persisted.
+// be persisted, and one wrapping ErrPayloadTooLarge when a compressed body
+// expands past the decode limit.
 func (d *Dispatcher) Capture(body []byte, headers http.Header) error {
 	req, err := Decode(body, headers)
 	if err != nil {
@@ -77,6 +89,14 @@ func (d *Dispatcher) Capture(body []byte, headers http.Header) error {
 		var de *DecodeError
 		if errors.As(err, &de) {
 			reason = de.Reason
+		}
+		if reason == ReasonTooLarge {
+			metrics.WebhookPayloadTooLarge()
+			d.logger.Error("webhook: decompressed push body exceeds limit, refusing push",
+				"limit_bytes", maxDecodedBytes,
+				"content_encoding", headers.Get("Content-Encoding"),
+				"content_type", headers.Get("Content-Type"))
+			return fmt.Errorf("%w: limit %d bytes", ErrPayloadTooLarge, maxDecodedBytes)
 		}
 		metrics.WebhookDecodeError(reason)
 		d.logger.Warn("webhook: cannot decode push body, not evaluated for webhook delivery",
@@ -106,6 +126,10 @@ func (d *Dispatcher) Capture(body []byte, headers http.Header) error {
 	case errors.Is(err, ErrQueueFull):
 		metrics.WebhookQueueFull()
 		d.logger.Error("webhook queue full, refusing matching push", "max_pending_bytes", d.cfg.Queue.MaxPendingBytes)
+	case errors.Is(err, ErrFailedFull):
+		metrics.WebhookFailedFull()
+		d.logger.Error("webhook failed bucket full, refusing matching push; replay or clear rejected batches (loki-gateway webhook-queue)",
+			"max_failed_bytes", d.cfg.Queue.MaxFailedBytes)
 	default:
 		metrics.WebhookPersistError()
 		d.logger.Error("webhook queue write failed, refusing matching push", "error", err)
@@ -113,18 +137,23 @@ func (d *Dispatcher) Capture(body []byte, headers http.Header) error {
 	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
-// Select returns the streams whose labels satisfy every webhook match entry.
+// Select returns the streams that match the webhook filter and can be mapped
+// to a node. A matching stream without a non-empty node label is left out of
+// the batch: the receiver validates batches as a whole, so one unmappable
+// stream would otherwise get the entire batch (and its valid streams)
+// permanently rejected. Such streams still reach Loki through the normal
+// routing of the original push; they are counted and logged here.
 func (d *Dispatcher) Select(streams []Stream) []Stream {
 	var out []Stream
 	for _, s := range streams {
 		if !labelsMatch(s.Stream, d.cfg.Match) {
 			continue
 		}
-		if _, ok := s.Stream[d.cfg.NodeLabel]; !ok {
-			// Still forwarded: dropping data here would be unrecoverable,
-			// while the receiver can decide what to do with an unmapped stream.
+		if s.Stream[d.cfg.NodeLabel] == "" {
 			metrics.WebhookMissingNodeLabel()
-			d.logger.Warn("webhook: matched stream lacks node label", "node_label", d.cfg.NodeLabel)
+			d.logger.Warn("webhook: matched stream has no node label, left out of webhook batch (still routed to Loki)",
+				"node_label", d.cfg.NodeLabel)
+			continue
 		}
 		out = append(out, s)
 	}

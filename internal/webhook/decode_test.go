@@ -156,3 +156,56 @@ func TestParseLabels(t *testing.T) {
 		}
 	}
 }
+
+func withDecodeLimit(t *testing.T, n int) {
+	t.Helper()
+	old := maxDecodedBytes
+	maxDecodedBytes = n
+	t.Cleanup(func() { maxDecodedBytes = old })
+}
+
+// jsonPushOfSize returns a valid Loki JSON push of exactly size bytes.
+func jsonPushOfSize(t *testing.T, size int) []byte {
+	t.Helper()
+	const head, tail = `{"streams":[{"stream":{"a":"b"},"values":[["1","`, `"]]}]}`
+	fill := size - len(head) - len(tail)
+	if fill < 0 {
+		t.Fatalf("size too small")
+	}
+	return []byte(head + string(bytes.Repeat([]byte("x"), fill)) + tail)
+}
+
+func TestDecodeLimitGzipBoundary(t *testing.T) {
+	withDecodeLimit(t, 1000)
+	gz := func(b []byte) []byte {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write(b)
+		_ = zw.Close()
+		return buf.Bytes()
+	}
+	h := http.Header{"Content-Encoding": {"gzip"}, "Content-Type": {"application/json"}}
+
+	if _, err := Decode(gz(jsonPushOfSize(t, 1000)), h); err != nil {
+		t.Fatalf("body exactly at the limit must decode: %v", err)
+	}
+	_, err := Decode(gz(jsonPushOfSize(t, 1001)), h)
+	if de, ok := err.(*DecodeError); !ok || de.Reason != ReasonTooLarge {
+		t.Fatalf("one byte over the limit must be too_large, got %v", err)
+	}
+}
+
+func TestDecodeLimitSnappyBoundary(t *testing.T) {
+	withDecodeLimit(t, 1000)
+	h := http.Header{"Content-Type": {"application/x-protobuf"}}
+
+	atLimit := make([]byte, 1000) // zeros: a (malformed) body of exactly 1000 decoded bytes
+	_, err := Decode(snappy.Encode(nil, atLimit), h)
+	if de, ok := err.(*DecodeError); !ok || de.Reason != ReasonProtobuf {
+		t.Fatalf("at the limit must pass the size check (and fail later as protobuf), got %v", err)
+	}
+	_, err = Decode(snappy.Encode(nil, make([]byte, 1001)), h)
+	if de, ok := err.(*DecodeError); !ok || de.Reason != ReasonTooLarge {
+		t.Fatalf("over the limit must be too_large, got %v", err)
+	}
+}
