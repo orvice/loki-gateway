@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
 
 	"butterfly.orx.me/core"
 	"butterfly.orx.me/core/app"
@@ -14,6 +16,7 @@ import (
 	grpcserver "github.com/orvice/loki-gateway/internal/grpc"
 	"github.com/orvice/loki-gateway/internal/httpapi"
 	"github.com/orvice/loki-gateway/internal/service"
+	"github.com/orvice/loki-gateway/internal/webhook"
 )
 
 const serviceName = "loki-gateway"
@@ -22,12 +25,21 @@ type AppConfig struct {
 	HTTP struct {
 		Greeting string `yaml:"greeting"`
 	} `yaml:"http"`
-	Loki internalconfig.LokiConfig `yaml:"loki"`
+	Loki    internalconfig.LokiConfig    `yaml:"loki"`
+	Webhook internalconfig.WebhookConfig `yaml:"webhook"`
 }
 
 func (c *AppConfig) Print() {}
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "webhook-queue" {
+		if err := webhook.RunAdmin(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	cfg := new(AppConfig)
 	svc := core.New(&app.Config{
 		Service:      serviceName,
@@ -43,6 +55,9 @@ func main() {
 				if err := cfg.Loki.Validate(); err != nil {
 					return err
 				}
+				if err := cfg.Webhook.Validate(); err != nil {
+					return err
+				}
 				_ = redisstore.GetClient("default")
 				return nil
 			},
@@ -56,6 +71,15 @@ func registerRoutes(r *gin.Engine, cfg *AppConfig) {
 	logger := bflog.FromContext(context.Background()).With("service", serviceName, "component", "loki-gateway")
 	fwd := forwarder.NewHTTPClient()
 	pushSvc := service.NewPushService(cfg.Loki, fwd, logger)
+	if cfg.Webhook.Enabled {
+		wh, err := webhook.New(cfg.Webhook, logger)
+		if err != nil {
+			// Refuse to start rather than run without the durability the
+			// operator asked for.
+			panic(err)
+		}
+		pushSvc.WithWebhook(wh)
+	}
 	querySvc := service.NewQueryService(cfg.Loki, fwd)
 
 	r.GET("/ping", func(c *gin.Context) {

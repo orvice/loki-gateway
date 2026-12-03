@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/orvice/loki-gateway/internal/config"
 	"github.com/orvice/loki-gateway/internal/forwarder"
 	"github.com/orvice/loki-gateway/internal/service"
+	"github.com/orvice/loki-gateway/internal/webhook"
 )
 
 func TestIntegrationPushRoutesToMatchedAndDefault(t *testing.T) {
@@ -126,5 +128,70 @@ func waitBody(t *testing.T, ch <-chan []byte) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for forwarded body")
+	}
+}
+
+func TestIntegrationPushReturns503WhenWebhookQueueFull(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	lokiHits := make(chan struct{}, 4)
+	loki := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lokiHits <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer loki.Close()
+	mu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mu.Close()
+
+	disp, err := webhook.New(config.WebhookConfig{
+		Enabled:     true,
+		URL:         mu.URL,
+		BearerToken: "tok",
+		Match:       map[string]string{"service": "v2ray"},
+		NodeLabel:   "node_id",
+		TimeoutMS:   500,
+		Queue:       config.WebhookQueue{Path: filepath.Join(t.TempDir(), "q.db"), MaxPendingBytes: 8, MaxFailedBytes: 1 << 20},
+		Retry:       config.WebhookRetry{InitialBackoffMS: 1, MaxBackoffMS: 10},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Close()
+
+	cfg := config.LokiConfig{
+		DefaultTarget: "loki-a",
+		Targets:       []config.LokiTarget{{Name: "loki-a", URL: loki.URL, TimeoutMS: 1000}},
+	}
+	pushSvc := service.NewPushService(cfg, forwarder.NewHTTPClient(), nil).WithWebhook(disp)
+	r := gin.New()
+	RegisterPushRoutes(r, pushSvc)
+
+	post := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/loki/api/v1/push", strings.NewReader(payload))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	w := post(`{"streams":[{"stream":{"service":"v2ray","node_id":"n1"},"values":[["1","hit"]]},{"stream":{"service":"nginx"},"values":[["2","miss"]]}]}`)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 503 with Retry-After, got %d %v", w.Code, w.Header())
+	}
+	select {
+	case <-lokiHits:
+		t.Fatalf("Loki received data from a refused push")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	w = post(`{"streams":[{"stream":{"service":"nginx"},"values":[["2","miss"]]}]}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("non-matching push should still be accepted, got %d", w.Code)
+	}
+	select {
+	case <-lokiHits:
+	case <-time.After(time.Second):
+		t.Fatalf("non-matching push not forwarded to Loki")
 	}
 }
