@@ -19,22 +19,15 @@ import (
 
 // Deliverer drains the queue to the webhook receiver, one batch at a time.
 //
-// Retry state (attempt count, next due time) lives in memory only. After a
-// restart every pending batch is simply due again, which is the right outcome:
-// the payload and its delivery ID are what must survive, and they do.
+// Retry state (attempt count, next due time) is persisted with the batch in
+// the queue, so a receiver's Retry-After and the backoff schedule hold across
+// a gateway restart as well as within one run.
 type Deliverer struct {
 	q      *Queue
 	cfg    config.WebhookConfig
 	client *http.Client
 	logger *slog.Logger
 	now    func() time.Time
-
-	retry map[uint64]*retryState
-}
-
-type retryState struct {
-	attempts int
-	next     time.Time
 }
 
 func NewDeliverer(q *Queue, cfg config.WebhookConfig, logger *slog.Logger) *Deliverer {
@@ -53,43 +46,32 @@ func NewDeliverer(q *Queue, cfg config.WebhookConfig, logger *slog.Logger) *Deli
 		},
 		logger: logger,
 		now:    time.Now,
-		retry:  make(map[uint64]*retryState),
 	}
 }
 
 // Run delivers until ctx is cancelled.
 func (d *Deliverer) Run(ctx context.Context) {
 	for ctx.Err() == nil {
-		rec, found, err := d.q.First(d.eligible)
+		rec, found, wakeAt, err := d.q.Next(d.now())
 		if err != nil {
 			d.logger.Error("read webhook queue failed", "error", err)
 			d.sleep(ctx, time.Second)
 			continue
 		}
 		if !found {
-			d.idle(ctx)
+			d.idle(ctx, wakeAt)
 			continue
 		}
 		d.deliver(ctx, rec)
 	}
 }
 
-func (d *Deliverer) eligible(seq uint64) bool {
-	st, ok := d.retry[seq]
-	return !ok || !d.now().Before(st.next)
-}
-
-// idle waits for new work or for the earliest backed-off batch to come due.
-func (d *Deliverer) idle(ctx context.Context) {
+// idle waits for new work or for the earliest backed-off batch (wakeAt, zero
+// if none) to come due.
+func (d *Deliverer) idle(ctx context.Context, wakeAt time.Time) {
 	var timer <-chan time.Time
-	if len(d.retry) > 0 {
-		var earliest time.Time
-		for _, st := range d.retry {
-			if earliest.IsZero() || st.next.Before(earliest) {
-				earliest = st.next
-			}
-		}
-		t := time.NewTimer(max(earliest.Sub(d.now()), time.Millisecond))
+	if !wakeAt.IsZero() {
+		t := time.NewTimer(max(wakeAt.Sub(d.now()), time.Millisecond))
 		defer t.Stop()
 		timer = t.C
 	}
@@ -123,10 +105,9 @@ func (d *Deliverer) deliver(ctx context.Context, rec Record) {
 			// The receiver has the batch. Leaving it queued means a later
 			// redelivery with the same ID, which the receiver dedupes.
 			d.logger.Error("ack webhook batch failed", "id", rec.ID, "error", err)
-			d.scheduleRetry(rec.Seq, "ack_error", 0)
+			d.scheduleRetry(rec, "ack_error", 0)
 			return
 		}
-		delete(d.retry, rec.Seq)
 		metrics.WebhookSuccess()
 
 	case err != nil:
@@ -136,21 +117,20 @@ func (d *Deliverer) deliver(ctx context.Context, rec Record) {
 			reason = "timeout"
 		}
 		d.logger.Warn("webhook delivery failed, will retry", "id", rec.ID, "reason", reason, "error", err)
-		d.scheduleRetry(rec.Seq, reason, 0)
+		d.scheduleRetry(rec, reason, 0)
 
 	case isRetryableStatus(status):
 		d.logger.Warn("webhook receiver unavailable, will retry", "id", rec.ID, "status", status)
-		d.scheduleRetry(rec.Seq, strconv.Itoa(status), retryAfter)
+		d.scheduleRetry(rec, strconv.Itoa(status), retryAfter)
 
 	default:
 		d.logger.Error("webhook receiver permanently rejected batch, parked in failed bucket", "id", rec.ID, "status", status)
 		metrics.WebhookRejected(status)
 		if err := d.q.Fail(rec.Seq, status, fmt.Sprintf("receiver returned %d", status)); err != nil {
 			d.logger.Error("park rejected webhook batch failed", "id", rec.ID, "error", err)
-			d.scheduleRetry(rec.Seq, "persist_error", 0)
+			d.scheduleRetry(rec, "persist_error", 0)
 			return
 		}
-		delete(d.retry, rec.Seq)
 	}
 }
 
@@ -158,18 +138,23 @@ func isRetryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
 }
 
-func (d *Deliverer) scheduleRetry(seq uint64, reason string, retryAfter time.Duration) {
-	st := d.retry[seq]
-	if st == nil {
-		st = &retryState{}
-		d.retry[seq] = st
+// scheduleRetry backs rec off and persists the schedule. Retry-After is a
+// floor: the wait is max(backoff, retryAfter), never shortened to
+// max_backoff_ms.
+func (d *Deliverer) scheduleRetry(rec Record, reason string, retryAfter time.Duration) {
+	attempts := rec.Attempts + 1
+	next := d.retryAt(attempts, retryAfter)
+	if err := d.q.Defer(rec.Seq, attempts, next); err != nil {
+		// The in-memory schedule still holds for this process; only a restart
+		// would lose the delay.
+		d.logger.Error("persist webhook retry schedule failed", "id", rec.ID, "error", err)
 	}
-	st.attempts++
-	wait := d.backoff(st.attempts)
-	// The receiver's Retry-After is a floor, never shortened to max_backoff_ms.
-	wait = max(wait, retryAfter)
-	st.next = d.now().Add(wait)
 	metrics.WebhookRetry(reason)
+}
+
+// retryAt is the time of the next attempt after the attempts-th failure.
+func (d *Deliverer) retryAt(attempts int, retryAfter time.Duration) time.Time {
+	return d.now().Add(max(d.backoff(attempts), retryAfter))
 }
 
 // backoff doubles from the initial delay up to the cap.

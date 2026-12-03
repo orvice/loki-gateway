@@ -16,7 +16,10 @@ const adminUsage = `usage: loki-gateway webhook-queue (failed|requeue) [flags] [
 
   failed    list permanently rejected batches
   requeue   move rejected batches back for redelivery (same delivery IDs),
-            as many as fit in the pending byte budget; the rest stay failed
+            as many as fit in the pending byte budget; the rest stay failed.
+            Batches that fit the budget but not the room left now can be
+            replayed by rerunning once the gateway drains; batches larger
+            than the whole budget are reported with the capacity they need
 
 flags:
   --config <file>            service config to read webhook.queue.* from
@@ -91,15 +94,20 @@ func RunAdmin(args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "%d failed batch(es)\n", len(recs))
 	case "requeue":
-		moved, remaining, err := q.Requeue()
+		_, pendingBytes, _, _ := q.Stats()
+		res, err := q.Requeue()
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "requeued %d batch(es); %d remain failed", moved, remaining)
-		if remaining > 0 {
-			fmt.Fprintf(out, " (did not fit in the pending budget of %d bytes; rerun after the gateway drains the queue)", capacity)
+		fmt.Fprintf(out, "requeued %d batch(es); %d remain failed\n", res.Moved, res.Remaining)
+		if res.Deferred > 0 {
+			fmt.Fprintf(out, "  %d batch(es) fit the pending capacity of %d bytes but not the room left right now (%d bytes free); rerun after the gateway drains the queue\n",
+				res.Deferred, capacity, max(capacity-pendingBytes, 0))
 		}
-		fmt.Fprintln(out)
+		if res.Oversized > 0 {
+			return fmt.Errorf("%d failed batch(es) are larger than the whole pending capacity of %d bytes and can never be requeued; raise webhook.queue.max_pending_bytes (or --max-pending-bytes) to at least %d bytes",
+				res.Oversized, capacity, res.MinCapacity)
+		}
 	}
 	return nil
 }

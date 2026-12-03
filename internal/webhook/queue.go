@@ -40,6 +40,13 @@ type Record struct {
 	FailedAt  time.Time
 	Status    int
 	LastError string
+
+	// Set only for records in the pending bucket. Attempts counts failed
+	// deliveries so far and NextAttempt is the earliest time the next one may
+	// be sent (zero means "now"). Both are persisted, so a receiver's
+	// Retry-After survives a gateway restart.
+	Attempts    int
+	NextAttempt time.Time
 }
 
 type recordHeader struct {
@@ -48,6 +55,14 @@ type recordHeader struct {
 	FailedMS  int64  `json:"failed_ms,omitempty"`
 	Status    int    `json:"status,omitempty"`
 	LastError string `json:"last_error,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+	NextMS    int64  `json:"next_ms,omitempty"`
+}
+
+// schedule is the retry state of one pending record.
+type schedule struct {
+	attempts int
+	next     time.Time
 }
 
 // Queue is a durable bbolt-backed FIFO. A batch is committed (fsync) before
@@ -64,6 +79,13 @@ type Queue struct {
 	failedCount  int
 
 	notify chan struct{}
+
+	// sched overrides the persisted retry state of a record. It is written
+	// before the disk write in Defer, so a failing disk cannot turn a backed-off
+	// batch into a hot retry loop. schedMu guards it independently of mu so the
+	// delivery loop never waits behind an Enqueue.
+	schedMu sync.Mutex
+	sched   map[uint64]schedule
 }
 
 // OpenQueue opens or creates the queue file and rebuilds counters from disk.
@@ -77,6 +99,7 @@ func OpenQueue(path string, maxPendingBytes, maxFailedBytes int64) (*Queue, erro
 		maxPendingBytes: maxPendingBytes,
 		maxFailedBytes:  maxFailedBytes,
 		notify:          make(chan struct{}, 1),
+		sched:           make(map[uint64]schedule),
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{bucketPending, bucketFailed} {
@@ -162,28 +185,89 @@ func (q *Queue) Enqueue(payload []byte) (string, error) {
 	return id, nil
 }
 
-// First returns the oldest pending record for which eligible(seq) is true.
-func (q *Queue) First(eligible func(seq uint64) bool) (Record, bool, error) {
-	var rec Record
-	found := false
-	err := q.db.View(func(tx *bolt.Tx) error {
+// Next returns the oldest pending record that is due at now. When none is due
+// it returns found=false and, if some record is backed off, wakeAt set to the
+// earliest time one becomes due (zero when the queue holds nothing).
+func (q *Queue) Next(now time.Time) (rec Record, found bool, wakeAt time.Time, err error) {
+	q.schedMu.Lock()
+	overrides := make(map[uint64]schedule, len(q.sched))
+	for k, v := range q.sched {
+		overrides[k] = v
+	}
+	q.schedMu.Unlock()
+
+	err = q.db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bucketPending).Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			seq := binary.BigEndian.Uint64(k)
-			if !eligible(seq) {
-				continue
-			}
 			h, payload, err := decodeRecord(v)
 			if err != nil {
 				return fmt.Errorf("corrupt record %d: %w", seq, err)
 			}
-			rec = Record{Seq: seq, ID: h.ID, Payload: append([]byte(nil), payload...)}
+			sc := schedule{attempts: h.Attempts}
+			if h.NextMS > 0 {
+				sc.next = time.UnixMilli(h.NextMS)
+			}
+			if o, ok := overrides[seq]; ok {
+				sc = o
+			}
+			if sc.next.After(now) {
+				if wakeAt.IsZero() || sc.next.Before(wakeAt) {
+					wakeAt = sc.next
+				}
+				continue
+			}
+			rec = Record{
+				Seq:         seq,
+				ID:          h.ID,
+				Payload:     append([]byte(nil), payload...),
+				Attempts:    sc.attempts,
+				NextAttempt: sc.next,
+			}
 			found = true
+			wakeAt = time.Time{}
 			return nil
 		}
 		return nil
 	})
-	return rec, found, err
+	return rec, found, wakeAt, err
+}
+
+// Defer records that delivery of seq failed: attempts is the new failure count
+// and next the earliest time to try again. The state is committed to disk so
+// it survives a restart. If the write fails the in-memory schedule still
+// applies for this process and the error is returned.
+func (q *Queue) Defer(seq uint64, attempts int, next time.Time) error {
+	q.schedMu.Lock()
+	q.sched[seq] = schedule{attempts: attempts, next: next}
+	q.schedMu.Unlock()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketPending)
+		v := b.Get(seqKey(seq))
+		if v == nil {
+			return nil
+		}
+		h, payload, err := decodeRecord(v)
+		if err != nil {
+			return err
+		}
+		h.Attempts = attempts
+		h.NextMS = next.UnixMilli()
+		nv, err := encodeRecord(h, payload)
+		if err != nil {
+			return err
+		}
+		return b.Put(seqKey(seq), nv)
+	})
+}
+
+func (q *Queue) forget(seq uint64) {
+	q.schedMu.Lock()
+	delete(q.sched, seq)
+	q.schedMu.Unlock()
 }
 
 // Ack removes a delivered record.
@@ -210,6 +294,7 @@ func (q *Queue) Ack(seq uint64) error {
 		return err
 	}
 	if removed {
+		q.forget(seq)
 		q.pendingCount = max(q.pendingCount-1, 0)
 		q.pendingBytes = max(q.pendingBytes-size, 0)
 		q.publishGauges()
@@ -239,6 +324,7 @@ func (q *Queue) Fail(seq uint64, status int, reason string) error {
 		if err != nil {
 			return err
 		}
+		h.Attempts, h.NextMS = 0, 0
 		h.FailedMS = time.Now().UnixMilli()
 		h.Status = status
 		h.LastError = reason
@@ -266,6 +352,7 @@ func (q *Queue) Fail(seq uint64, status int, reason string) error {
 	if !found {
 		return nil
 	}
+	q.forget(seq)
 	q.pendingCount = max(q.pendingCount-1, 0)
 	q.pendingBytes = max(q.pendingBytes-moved, 0)
 	q.failedCount++
@@ -297,41 +384,65 @@ func (q *Queue) Failed() ([]Record, error) {
 	return out, err
 }
 
+// RequeueResult describes one offline replay.
+type RequeueResult struct {
+	// Moved batches went back to the pending queue.
+	Moved int
+	// Remaining batches are still in the failed bucket, untouched. It equals
+	// Deferred + Oversized.
+	Remaining int
+	// Deferred batches fit the configured pending capacity but not the room
+	// left right now; they can be replayed after the queue drains.
+	Deferred int
+	// Oversized batches are larger than the whole configured pending capacity
+	// and can never be replayed until it is raised.
+	Oversized int
+	// MinCapacity is, when Oversized > 0, the smallest max_pending_bytes that
+	// admits the largest failed batch.
+	MinCapacity int64
+}
+
 // Requeue moves failed records back to the end of the pending queue, oldest
 // first, keeping their delivery IDs. Only as many as fit in the remaining
 // pending byte budget are moved; the rest stay in the failed bucket untouched.
-// It returns how many were moved and how many remain failed.
-func (q *Queue) Requeue() (moved, remaining int, err error) {
+//
+// It walks the failed bucket with a cursor and sizes each record from its
+// encoded length, so batches that are not moved are never copied or decoded:
+// memory grows with the bytes actually moved, not with the failed bucket.
+func (q *Queue) Requeue() (RequeueResult, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	var res RequeueResult
 	var movedBytes int64
-	err = q.db.Update(func(tx *bolt.Tx) error {
+	err := q.db.Update(func(tx *bolt.Tx) error {
 		pending, failed := tx.Bucket(bucketPending), tx.Bucket(bucketFailed)
 
-		// Collect first: deleting while iterating a bbolt cursor skips keys.
-		type item struct {
-			key, val []byte
-		}
-		var items []item
-		if err := failed.ForEach(func(k, v []byte) error {
-			items = append(items, item{append([]byte(nil), k...), append([]byte(nil), v...)})
-			return nil
-		}); err != nil {
-			return err
-		}
-
+		// Deleting while iterating a bbolt cursor skips keys, so remember the
+		// keys of moved records and delete them afterwards.
+		var movedKeys [][]byte
 		budget := q.maxPendingBytes - q.pendingBytes
-		for _, it := range items {
-			h, payload, err := decodeRecord(it.val)
+		err := failed.ForEach(func(k, v []byte) error {
+			size, err := payloadSize(v)
 			if err != nil {
 				return err
 			}
-			size := int64(len(payload))
 			if size > budget {
-				continue
+				res.Remaining++
+				if size > q.maxPendingBytes {
+					res.Oversized++
+					res.MinCapacity = max(res.MinCapacity, size)
+				} else {
+					res.Deferred++
+				}
+				return nil
+			}
+			h, payload, err := decodeRecord(v)
+			if err != nil {
+				return err
 			}
 			h.FailedMS, h.Status, h.LastError = 0, 0, ""
+			h.Attempts, h.NextMS = 0, 0
 			nv, err := encodeRecord(h, payload)
 			if err != nil {
 				return err
@@ -343,28 +454,47 @@ func (q *Queue) Requeue() (moved, remaining int, err error) {
 			if err := pending.Put(seqKey(seq), nv); err != nil {
 				return err
 			}
-			if err := failed.Delete(it.key); err != nil {
-				return err
-			}
+			movedKeys = append(movedKeys, append([]byte(nil), k...))
 			budget -= size
 			movedBytes += size
-			moved++
+			res.Moved++
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		remaining = len(items) - moved
+		for _, k := range movedKeys {
+			if err := failed.Delete(k); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return RequeueResult{}, err
 	}
-	q.pendingCount += moved
+	q.pendingCount += res.Moved
 	q.pendingBytes += movedBytes
-	q.failedCount = max(q.failedCount-moved, 0)
+	q.failedCount = max(q.failedCount-res.Moved, 0)
 	q.failedBytes = max(q.failedBytes-movedBytes, 0)
 	q.publishGauges()
-	if moved > 0 {
+	if res.Moved > 0 {
 		q.signal()
 	}
-	return moved, remaining, nil
+	return res, nil
+}
+
+// payloadSize returns the payload length of an encoded record without
+// decoding or copying it.
+func payloadSize(v []byte) (int64, error) {
+	if len(v) < 4 {
+		return 0, errors.New("short record")
+	}
+	n := int64(binary.BigEndian.Uint32(v))
+	if 4+n > int64(len(v)) {
+		return 0, errors.New("bad header length")
+	}
+	return int64(len(v)) - 4 - n, nil
 }
 
 func (q *Queue) signal() {

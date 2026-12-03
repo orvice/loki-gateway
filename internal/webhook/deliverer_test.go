@@ -360,13 +360,12 @@ func TestRetryAfterIsAFloorNotCappedByMaxBackoff(t *testing.T) {
 	}, nil)
 	d.now = func() time.Time { return now }
 
-	d.scheduleRetry(1, "503", 5*time.Minute) // far above max_backoff_ms
-	if got := d.retry[1].next; got.Before(now.Add(5 * time.Minute)) {
+	// Far above max_backoff_ms.
+	if got := d.retryAt(1, 5*time.Minute); got.Before(now.Add(5 * time.Minute)) {
 		t.Fatalf("retry scheduled at +%v, earlier than the receiver's 5m", got.Sub(now))
 	}
 	// Retry-After shorter than the backoff does not shorten the backoff.
-	d.scheduleRetry(2, "503", time.Millisecond)
-	if got := d.retry[2].next; got != now.Add(10*time.Millisecond) {
+	if got := d.retryAt(1, time.Millisecond); got != now.Add(10*time.Millisecond) {
 		t.Fatalf("backoff shortened: +%v", got.Sub(now))
 	}
 }
@@ -418,4 +417,88 @@ func TestRetryAfterHTTPDateDelaysRetry(t *testing.T) {
 			return target.Format(http.TimeFormat)
 		},
 		func(time.Time) time.Time { return target })
+}
+
+// runDeliverer runs a deliverer on a fixed fake clock until stop is called.
+func runDeliverer(t *testing.T, q *Queue, cfg config.WebhookConfig, now time.Time) (stop func()) {
+	t.Helper()
+	d := NewDeliverer(q, cfg, nil)
+	d.now = func() time.Time { return now }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { d.Run(ctx); close(done) }()
+	var once sync.Once
+	stop = func() { once.Do(func() { cancel(); <-done }) }
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestRetryAfterSurvivesGatewayRestart(t *testing.T) {
+	var (
+		mu0       sync.Mutex
+		throttle  = true
+		throttled int
+	)
+	mu := newMUMock(t, func(m *muMock, w http.ResponseWriter, _ *http.Request, rec received) {
+		mu0.Lock()
+		limited := throttle
+		if limited {
+			throttled++
+		}
+		mu0.Unlock()
+		if limited {
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		m.apply(rec)
+		w.WriteHeader(http.StatusOK)
+	})
+	cfg := testWebhookCfg(mu.srv.URL)
+	t0 := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+
+	q, path := openTestQueue(t, 1<<20, 1<<20)
+	id, _ := q.Enqueue([]byte(`{"streams":[{"stream":{"node_id":"n1"},"values":[["1","x"]]}]}`))
+
+	// Run 1: the receiver answers 429 + Retry-After: 600.
+	stop := runDeliverer(t, q, cfg, t0)
+	eventually(t, "429", func() bool { r, _ := mu.snapshot(); return len(r) == 1 })
+	eventually(t, "retry schedule persisted", func() bool {
+		_, found, wakeAt, _ := q.Next(t0)
+		return !found && wakeAt.Equal(t0.Add(600*time.Second))
+	})
+	stop()
+	_ = q.Close()
+
+	// The receiver recovers, and the gateway restarts on the same queue file.
+	mu0.Lock()
+	throttle = false
+	mu0.Unlock()
+	q2, err := OpenQueue(path, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q2.Close()
+
+	// Run 2: 599s after the 429 the batch is not yet due, so nothing is sent.
+	stop = runDeliverer(t, q2, cfg, t0.Add(599*time.Second))
+	time.Sleep(200 * time.Millisecond)
+	stop()
+	if reqs, _ := mu.snapshot(); len(reqs) != 1 {
+		t.Fatalf("sent %d requests; the restarted gateway ignored Retry-After", len(reqs))
+	}
+	if pendingCount(q2) != 1 {
+		t.Fatalf("batch must stay queued, pending=%d", pendingCount(q2))
+	}
+
+	// Run 3: once the 600s have passed it is delivered under the original ID.
+	runDeliverer(t, q2, cfg, t0.Add(601*time.Second))
+	eventually(t, "delivery after Retry-After", func() bool { return pendingCount(q2) == 0 })
+	reqs, applied := mu.snapshot()
+	if len(reqs) != 2 || reqs[1].id != id {
+		t.Fatalf("want 2nd request with original ID %s, got %+v", id, reqs)
+	}
+	if _, ok := applied[id]; !ok || len(applied) != 1 {
+		t.Fatalf("batch not applied exactly once: %v", applied)
+	}
 }

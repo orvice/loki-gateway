@@ -107,7 +107,7 @@ by the sender; fix the collector batch size.
 | No stream matches / feature off | Normal Loki routing only. |
 | Matched and queued durably | Loki forwarding proceeds, push returns `204`; delivery runs in the background. |
 | Receiver `2xx` | Batch acknowledged and removed. |
-| Timeout, network error, `408`, `429`, `5xx` | Retried with exponential backoff (default 1s doubling to 5m), same ID and payload. `Retry-After` (seconds or HTTP date) is a floor: the retry is never earlier than the receiver asked, even beyond `max_backoff_ms`. A backed-off batch does not block later ones. |
+| Timeout, network error, `408`, `429`, `5xx` | Retried with exponential backoff (default 1s doubling to 5m), same ID and payload. `Retry-After` (seconds or HTTP date) is a floor: the retry is never earlier than the receiver asked, even beyond `max_backoff_ms`. The attempt count and next-attempt time are stored with the batch, so the delay is still honoured after a gateway restart. A backed-off batch does not block later ones. |
 | Other `4xx` (and `3xx`; redirects are not followed) | Batch parked in the failed bucket and **kept until an operator replays or clears it**; delivery continues with the next batch. |
 | Queue full, failed bucket full, or disk write error | The whole matching push gets `503` + `Retry-After` **before** anything is forwarded to Loki, so the upstream retry is safe. Pushes without matching streams are unaffected. |
 | Compressed body expands past 128 MiB | `413` before any Loki forwarding. |
@@ -139,9 +139,13 @@ collector retries `503` for the gateway endpoint.
   `requeue` only moves as many batches as fit in the remaining
   `max_pending_bytes` (from `--config`, default `$BUTTERFLY_CONFIG_FILE_PATH`,
   or `--max-pending-bytes`); it refuses to run without a budget. Batches that do
-  not fit stay in the failed bucket untouched: start the gateway, let it drain,
-  stop it and run `requeue` again. Requeued batches keep their original
-  delivery ID.
+  not fit stay in the failed bucket untouched and are not read into memory, so
+  memory use follows the batches actually moved. If the remaining batches fit
+  the configured capacity but not the room left now, start the gateway, let it
+  drain, stop it and run `requeue` again. If a batch is larger than the whole
+  `max_pending_bytes`, the command fails and prints the capacity it needs;
+  raise `max_pending_bytes` to at least that value. Requeued batches keep their
+  original delivery ID and start with a fresh retry schedule.
 
 Metrics (Prometheus): `webhook_pending_batches`, `webhook_pending_bytes`,
 `webhook_enqueued_batches_total`, `webhook_delivery_success_total`,

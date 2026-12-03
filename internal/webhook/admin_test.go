@@ -73,3 +73,37 @@ func TestAdminReadsBudgetAndPathFromConfig(t *testing.T) {
 		t.Fatalf("output: %q", out.String())
 	}
 }
+
+func TestAdminRequeueReportsDeferredAndOversizedDifferently(t *testing.T) {
+	q, path := openTestQueue(t, 1<<20, 1<<20)
+	failOne(t, q, strings.Repeat("s", 30))
+	failOne(t, q, strings.Repeat("L", 100))
+	_ = q.Close()
+
+	// Capacity 120 holds both; 100 bytes pending leaves room for neither, so
+	// this is a "wait for the queue to drain" case, not a capacity problem.
+	pre, err := OpenQueue(path, 120, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pre.Enqueue([]byte(strings.Repeat("p", 100))); err != nil {
+		t.Fatal(err)
+	}
+	_ = pre.Close()
+	var out bytes.Buffer
+	if err := RunAdmin([]string{"requeue", "--max-pending-bytes", "120", path}, &out); err != nil {
+		t.Fatalf("deferred is not an error: %v", err)
+	}
+	if !strings.Contains(out.String(), "requeued 0 batch(es); 2 remain failed") ||
+		!strings.Contains(out.String(), "not the room left right now (20 bytes free)") ||
+		strings.Contains(out.String(), "never") {
+		t.Fatalf("output: %q", out.String())
+	}
+
+	// Capacity 50: the 100-byte batch exceeds the whole budget. Say how much is needed.
+	out.Reset()
+	err = RunAdmin([]string{"requeue", "--max-pending-bytes", "50", path}, &out)
+	if err == nil || !strings.Contains(err.Error(), "can never be requeued") || !strings.Contains(err.Error(), "at least 100 bytes") {
+		t.Fatalf("want a capacity error naming 100 bytes, got %v (out %q)", err, out.String())
+	}
+}
