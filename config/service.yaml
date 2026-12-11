@@ -35,6 +35,8 @@ webhook:
   bearer_token_env: "MU_ACCESS_WEBHOOK_TOKEN"
   match:
     service: "v2ray"             # example only: use the labels of the real push
+    # A label may allow several values (any-of); keys are AND-ed:
+    # compose_service: [v2ray, trojan, trajon]
   node_label: "node_id"          # example only: label that maps to a MU node
   timeout_ms: 5000
   queue:

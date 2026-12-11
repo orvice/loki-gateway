@@ -17,7 +17,7 @@ func newTestDispatcher(t *testing.T, mutate func(*config.WebhookConfig)) *Dispat
 		Enabled:     true,
 		URL:         "http://127.0.0.1:1", // never reached in these tests
 		BearerToken: "tok",
-		Match:       map[string]string{"service": "v2ray"},
+		Match:       map[string]config.LabelValues{"service": {"v2ray"}},
 		NodeLabel:   "node_id",
 		TimeoutMS:   100,
 		Queue:       config.WebhookQueue{Path: filepath.Join(t.TempDir(), "q.db"), MaxPendingBytes: 1 << 30, MaxFailedBytes: 1 << 30},
@@ -45,6 +45,41 @@ func TestSelectLeavesOutStreamsWithoutNodeLabel(t *testing.T) {
 	got := d.Select(streams)
 	if len(got) != 1 || got[0].Stream["node_id"] != "n1" {
 		t.Fatalf("Select: %+v", got)
+	}
+}
+
+func TestSelectMultiValueMatch(t *testing.T) {
+	d := newTestDispatcher(t, func(c *config.WebhookConfig) {
+		c.Match = map[string]config.LabelValues{
+			"type":            {"mu"},
+			"source":          {"stdout"},
+			"compose_service": {"v2ray", "trojan", "trajon"},
+		}
+		c.NodeLabel = "nodes"
+	})
+	mk := func(svc, typ string) Stream {
+		return Stream{Stream: map[string]string{
+			"type": typ, "source": "stdout", "compose_service": svc, "nodes": "n1",
+		}}
+	}
+	streams := []Stream{
+		mk("v2ray", "mu"), mk("trojan", "mu"), mk("trajon", "mu"), // all hit
+		mk("nginx", "mu"),     // value not in list
+		mk("trojan", "other"), // AND semantics: other key mismatches
+		{Stream: map[string]string{"type": "mu", "source": "stdout", "nodes": "n1"}}, // key missing
+	}
+	got := d.Select(streams)
+	if len(got) != 3 {
+		t.Fatalf("want 3 matched streams, got %d: %+v", len(got), got)
+	}
+	for i, svc := range []string{"v2ray", "trojan", "trajon"} {
+		if got[i].Stream["compose_service"] != svc {
+			t.Fatalf("stream %d: want %s, got %+v", i, svc, got[i].Stream)
+		}
+		// Original labels are preserved untouched for the receiver.
+		if got[i].Stream["nodes"] != "n1" || got[i].Stream["type"] != "mu" || got[i].Stream["source"] != "stdout" {
+			t.Fatalf("labels not preserved: %+v", got[i].Stream)
+		}
 	}
 }
 

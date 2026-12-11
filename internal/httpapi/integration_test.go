@@ -149,7 +149,7 @@ func TestIntegrationPushReturns503WhenWebhookQueueFull(t *testing.T) {
 		Enabled:     true,
 		URL:         mu.URL,
 		BearerToken: "tok",
-		Match:       map[string]string{"service": "v2ray"},
+		Match:       map[string]config.LabelValues{"service": {"v2ray"}},
 		NodeLabel:   "node_id",
 		TimeoutMS:   500,
 		Queue:       config.WebhookQueue{Path: filepath.Join(t.TempDir(), "q.db"), MaxPendingBytes: 8, MaxFailedBytes: 1 << 20},

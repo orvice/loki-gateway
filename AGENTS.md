@@ -38,7 +38,7 @@ Request → HTTP Handler → Service (routing) → Forwarder → Loki targets
 - **Framework**: Uses `butterfly.orx.me/core` framework with YAML config, Gin router, and Redis store
 
 ## Config Requirements
-- `webhook` is optional; validated only when `enabled: true` (url, non-empty `match`, `node_label`, `bearer_token_env` set in environment, `queue.path`)
+- `webhook` is optional; validated only when `enabled: true` (url, non-empty `match` (each label is a string or a non-empty list of allowed strings; keys are AND-ed), `node_label`, `bearer_token_env` set in environment, `queue.path`)
 - `loki.default_target` must reference an existing target name
 - `loki.targets` requires at least one target with `name` and `url`
 - `timeout_ms` defaults to 3000ms if not specified
