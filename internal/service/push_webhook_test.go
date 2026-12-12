@@ -60,7 +60,7 @@ func newDispatcherWith(t *testing.T, url string, maxPending int64, mutate func(*
 		Enabled:     true,
 		URL:         url,
 		BearerToken: "tok",
-		Match:       map[string]string{"service": "v2ray"},
+		Match:       map[string]config.LabelValues{"service": {"v2ray"}},
 		NodeLabel:   "node_id",
 		TimeoutMS:   500,
 		Queue: config.WebhookQueue{

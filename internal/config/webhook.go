@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -18,18 +20,64 @@ const (
 // HTTP webhook (the MU Server). When Enabled is false nothing else is read or
 // validated and the gateway behaves exactly as without the feature.
 type WebhookConfig struct {
-	Enabled        bool              `yaml:"enabled"`
-	URL            string            `yaml:"url"`
-	BearerTokenEnv string            `yaml:"bearer_token_env"`
-	Match          map[string]string `yaml:"match"`
-	NodeLabel      string            `yaml:"node_label"`
-	TimeoutMS      int               `yaml:"timeout_ms"`
-	Queue          WebhookQueue      `yaml:"queue"`
-	Retry          WebhookRetry      `yaml:"retry"`
+	Enabled        bool                   `yaml:"enabled"`
+	URL            string                 `yaml:"url"`
+	BearerTokenEnv string                 `yaml:"bearer_token_env"`
+	Match          map[string]LabelValues `yaml:"match"`
+	NodeLabel      string                 `yaml:"node_label"`
+	TimeoutMS      int                    `yaml:"timeout_ms"`
+	Queue          WebhookQueue           `yaml:"queue"`
+	Retry          WebhookRetry           `yaml:"retry"`
 
 	// BearerToken is resolved from BearerTokenEnv by Validate. It is never read
 	// from YAML so that the secret stays in the environment.
 	BearerToken string `yaml:"-"`
+}
+
+// LabelValues is the set of allowed values for one webhook.match label. In
+// YAML it is either a single string (the original form, `compose_service:
+// v2ray`) or a list of strings (`compose_service: [v2ray, trojan]`). A label
+// matches when its value equals any entry.
+type LabelValues []string
+
+// UnmarshalYAML accepts a scalar or a sequence of scalars and rejects every
+// other node kind with an explicit error.
+func (v *LabelValues) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return fmt.Errorf("line %d: label value must be a string or a list of strings: %w", node.Line, err)
+		}
+		*v = LabelValues{s}
+		return nil
+	case yaml.SequenceNode:
+		out := make(LabelValues, 0, len(node.Content))
+		for _, item := range node.Content {
+			if item.Kind != yaml.ScalarNode {
+				return fmt.Errorf("line %d: label value list must contain only strings", item.Line)
+			}
+			var s string
+			if err := item.Decode(&s); err != nil {
+				return fmt.Errorf("line %d: label value list must contain only strings: %w", item.Line, err)
+			}
+			out = append(out, s)
+		}
+		*v = out
+		return nil
+	default:
+		return fmt.Errorf("line %d: label value must be a string or a list of strings", node.Line)
+	}
+}
+
+// Matches reports whether got equals any allowed value.
+func (v LabelValues) Matches(got string) bool {
+	for _, want := range v {
+		if got == want {
+			return true
+		}
+	}
+	return false
 }
 
 type WebhookQueue struct {
@@ -68,9 +116,12 @@ func (c *WebhookConfig) Validate() error {
 	if len(c.Match) == 0 {
 		return fmt.Errorf("webhook.match must contain at least one label")
 	}
-	for k := range c.Match {
+	for k, vals := range c.Match {
 		if k == "" {
 			return fmt.Errorf("webhook.match contains empty label name")
+		}
+		if len(vals) == 0 {
+			return fmt.Errorf("webhook.match.%s must have at least one value", k)
 		}
 	}
 

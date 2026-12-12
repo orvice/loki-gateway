@@ -160,10 +160,10 @@ func (d *Dispatcher) Select(streams []Stream) []Stream {
 	return out
 }
 
-func labelsMatch(labels, match map[string]string) bool {
-	for k, v := range match {
+func labelsMatch(labels map[string]string, match map[string]config.LabelValues) bool {
+	for k, allowed := range match {
 		got, ok := labels[k]
-		if !ok || got != v {
+		if !ok || !allowed.Matches(got) {
 			return false
 		}
 	}

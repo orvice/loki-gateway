@@ -40,7 +40,7 @@ make build  # build binary to ./bin/loki-gateway
 
 Nodes keep writing V2Fly access logs to stdout and the existing Loki routing is
 unchanged. With `webhook.enabled: true` the gateway additionally selects
-streams by exact label match and delivers them to the MU Server, which owns
+streams by exact label match (each label may allow several values, see below) and delivers them to the MU Server, which owns
 parsing, node/user attribution and ClickHouse writes.
 
 ```yaml
@@ -48,7 +48,7 @@ webhook:
   enabled: true
   url: "https://mu-api.example.com/internal/v1/loki/v2fly"
   bearer_token_env: "MU_ACCESS_WEBHOOK_TOKEN"   # token comes from the environment
-  match:                                         # all entries must match
+  match:                                         # all keys must match (AND)
     service: "v2ray"                             # example; use the real push labels
   node_label: "node_id"                          # example; label that maps to a MU node
   timeout_ms: 5000
@@ -60,6 +60,30 @@ webhook:
 Omitting `webhook` or setting `enabled: false` keeps today's behaviour exactly;
 no token or queue file is needed. The example labels are not production
 defaults: confirm them against a real (redacted) node push before enabling.
+
+### Matching several values per label
+
+Each `match` entry is either a single string (exact match, the original form)
+or a list of strings; the label matches when its value equals **any** list
+entry. Different keys are still combined with AND. This lets one webhook cover
+several log sources, e.g. MU node V2Ray and Trojan containers (the Trojan
+container's `compose_service` label is spelled both `trojan` and `trajon` in
+the field):
+
+```yaml
+webhook:
+  match:
+    type: mu
+    source: stdout
+    compose_service: [v2ray, trojan, trajon]   # any of these values
+  node_label: "nodes"
+```
+
+A single string and a one-element list are equivalent. An empty list
+(`compose_service: []`) or a value that is neither a string nor a list of
+strings (e.g. a mapping) is a configuration error. Matched streams are
+forwarded with their original Loki labels unchanged (`compose_service`,
+`nodes`, ...), so the receiver can tell the source and protocol apart.
 
 ### Request contract
 
