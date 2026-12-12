@@ -11,13 +11,17 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/orvice/loki-gateway/internal/config"
 	"github.com/orvice/loki-gateway/internal/metrics"
 )
 
-// Deliverer drains the queue to the webhook receiver, one batch at a time.
+// Deliverer drains the queue to the webhook receiver. RunWorkers runs several
+// delivery loops concurrently; each lends one batch at a time from the queue
+// (Queue.Claim), so no batch is ever in flight twice. The receiver dedupes by
+// Idempotency-Key, so cross-batch ordering is not preserved.
 //
 // Retry state (attempt count, next due time) is persisted with the batch in
 // the queue, so a receiver's Retry-After and the backoff schedule hold across
@@ -34,11 +38,18 @@ func NewDeliverer(q *Queue, cfg config.WebhookConfig, logger *slog.Logger) *Deli
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// Size the keep-alive pool for the worker count so concurrent deliveries
+	// reuse HTTPS connections instead of reconnecting across the ocean.
+	workers := max(cfg.Workers, 1)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = max(transport.MaxIdleConns, workers)
+	transport.MaxIdleConnsPerHost = workers
 	return &Deliverer{
 		q:   q,
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
+			Transport: transport,
+			Timeout:   time.Duration(cfg.TimeoutMS) * time.Millisecond,
 			// A redirected POST may be replayed as a GET, which a receiver
 			// could answer 2xx without having stored the batch. Surface 3xx
 			// as a rejection instead.
@@ -49,10 +60,26 @@ func NewDeliverer(q *Queue, cfg config.WebhookConfig, logger *slog.Logger) *Deli
 	}
 }
 
-// Run delivers until ctx is cancelled.
+// RunWorkers runs cfg.Workers (at least 1) delivery loops and returns once
+// ctx is cancelled and all of them have exited.
+func (d *Deliverer) RunWorkers(ctx context.Context) {
+	n := max(d.cfg.Workers, 1)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.Run(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+// Run is one delivery loop; it delivers until ctx is cancelled. Several may
+// run concurrently on the same Deliverer.
 func (d *Deliverer) Run(ctx context.Context) {
 	for ctx.Err() == nil {
-		rec, found, wakeAt, err := d.q.Next(d.now())
+		rec, found, wakeAt, err := d.q.Claim(d.now())
 		if err != nil {
 			d.logger.Error("read webhook queue failed", "error", err)
 			d.sleep(ctx, time.Second)
@@ -62,6 +89,10 @@ func (d *Deliverer) Run(ctx context.Context) {
 			d.idle(ctx, wakeAt)
 			continue
 		}
+		// Enqueue wakes a single idle worker; pass the wake-up on so a burst of
+		// batches fans out across all idle workers. A worker that finds
+		// nothing does not signal, which ends the chain.
+		d.q.signal()
 		d.deliver(ctx, rec)
 	}
 }
@@ -96,6 +127,9 @@ func (d *Deliverer) deliver(ctx context.Context, rec Record) {
 	status, retryAfter, err := d.post(ctx, rec)
 	metrics.WebhookLatency(time.Since(start).Seconds())
 	if ctx.Err() != nil {
+		// Shutting down with the outcome unknown: hand the batch back
+		// unchanged; it stays queued and is redelivered with the same ID.
+		d.q.Release(rec.Seq)
 		return
 	}
 

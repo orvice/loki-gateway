@@ -52,10 +52,24 @@ webhook:
     service: "v2ray"                             # example; use the real push labels
   node_label: "node_id"                          # example; label that maps to a MU node
   timeout_ms: 5000
+  workers: 1                                     # concurrent deliveries, 1..64 (default 1)
   queue:
     path: "/var/lib/loki-gateway/webhook.db"     # persistent volume, single instance
     max_pending_bytes: 268435456
 ```
+
+`workers` sets how many batches are delivered concurrently. Delivery is one
+request per batch over a cross-network HTTPS round trip, so a single worker caps
+throughput at roughly `1 / latency` batches per second; raise it (for example
+`8`-`16`) when the queue backlog grows or `event_time` lags `received_at`. Each
+batch is lent to exactly one worker at a time and keeps its own
+`Idempotency-Key`, backoff and `Retry-After`, so a failing batch never holds up
+the others. Because the receiver dedupes by `Idempotency-Key`, batches are no
+longer delivered in strict queue order when `workers > 1`. The default `1`
+behaves exactly as before; the value must be between 1 and 64, anything else
+fails startup with a clear error. The queue file format is unchanged, so an
+existing backlog is drained by the new workers after a plain restart. The HTTP
+keep-alive pool is sized to `workers`.
 
 Omitting `webhook` or setting `enabled: false` keeps today's behaviour exactly;
 no token or queue file is needed. The example labels are not production

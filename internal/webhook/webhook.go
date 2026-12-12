@@ -53,12 +53,12 @@ func New(cfg config.WebhookConfig, logger *slog.Logger) (*Dispatcher, error) {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		deliverer.Run(ctx)
+		deliverer.RunWorkers(ctx)
 	}()
 
 	pending, bytes, failed, failedBytes := q.Stats()
 	logger.Info("webhook enabled",
-		"url", cfg.URL, "queue", cfg.Queue.Path,
+		"url", cfg.URL, "queue", cfg.Queue.Path, "workers", max(cfg.Workers, 1),
 		"pending_batches", pending, "pending_bytes", bytes,
 		"failed_batches", failed, "failed_bytes", failedBytes)
 	return d, nil
