@@ -134,3 +134,46 @@ func TestLabelValuesMatches(t *testing.T) {
 		t.Fatalf("unexpected Matches results")
 	}
 }
+
+func TestWebhookWorkersDefaultAndRange(t *testing.T) {
+	c := validWebhook(t)
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Workers != 1 {
+		t.Fatalf("default workers = %d, want 1", c.Workers)
+	}
+
+	for _, n := range []int{1, 2, 16, 64} {
+		c := validWebhook(t)
+		c.Workers = n
+		if err := c.Validate(); err != nil {
+			t.Fatalf("workers=%d must be valid: %v", n, err)
+		}
+		if c.Workers != n {
+			t.Fatalf("workers=%d changed to %d", n, c.Workers)
+		}
+	}
+
+	for _, n := range []int{-1, -100, 65, 1000} {
+		c := validWebhook(t)
+		c.Workers = n
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "webhook.workers") {
+			t.Fatalf("workers=%d: want webhook.workers error, got %v", n, err)
+		}
+	}
+}
+
+func TestWebhookWorkersYAML(t *testing.T) {
+	c := validWebhook(t)
+	if err := yaml.Unmarshal([]byte("workers: 8\n"), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Workers != 8 {
+		t.Fatalf("workers = %d, want 8", c.Workers)
+	}
+}

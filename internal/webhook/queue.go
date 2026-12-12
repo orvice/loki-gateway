@@ -86,6 +86,14 @@ type Queue struct {
 	// delivery loop never waits behind an Enqueue.
 	schedMu sync.Mutex
 	sched   map[uint64]schedule
+
+	// inflight holds the Seq of every record lent out by Claim and not yet
+	// released (Ack, Fail, Defer or Release). It is memory only: the on-disk
+	// format is unchanged, and after a restart nothing is in flight, so every
+	// pending record is claimable again. It is guarded by schedMu. claimMu
+	// serializes Claim so two workers can never pick the same record.
+	claimMu  sync.Mutex
+	inflight map[uint64]struct{}
 }
 
 // OpenQueue opens or creates the queue file and rebuilds counters from disk.
@@ -100,6 +108,7 @@ func OpenQueue(path string, maxPendingBytes, maxFailedBytes int64) (*Queue, erro
 		maxFailedBytes:  maxFailedBytes,
 		notify:          make(chan struct{}, 1),
 		sched:           make(map[uint64]schedule),
+		inflight:        make(map[uint64]struct{}),
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{bucketPending, bucketFailed} {
@@ -185,14 +194,36 @@ func (q *Queue) Enqueue(payload []byte) (string, error) {
 	return id, nil
 }
 
-// Next returns the oldest pending record that is due at now. When none is due
-// it returns found=false and, if some record is backed off, wakeAt set to the
-// earliest time one becomes due (zero when the queue holds nothing).
+// Next returns the oldest pending record that is due at now and not currently
+// lent out by Claim. When none is due it returns found=false and, if some
+// record is backed off, wakeAt set to the earliest time one becomes due (zero
+// when the queue holds nothing). Next only peeks: it does not lend the record
+// out, so concurrent callers should use Claim instead.
 func (q *Queue) Next(now time.Time) (rec Record, found bool, wakeAt time.Time, err error) {
+	return q.next(now, false)
+}
+
+// Claim is Next for concurrent workers: the returned record is lent out and
+// no other Claim returns it until it is released by Ack, Fail, Defer or
+// Release. Every claimed record must be released exactly once by its holder.
+func (q *Queue) Claim(now time.Time) (rec Record, found bool, wakeAt time.Time, err error) {
+	return q.next(now, true)
+}
+
+func (q *Queue) next(now time.Time, claim bool) (rec Record, found bool, wakeAt time.Time, err error) {
+	if claim {
+		q.claimMu.Lock()
+		defer q.claimMu.Unlock()
+	}
+
 	q.schedMu.Lock()
 	overrides := make(map[uint64]schedule, len(q.sched))
 	for k, v := range q.sched {
 		overrides[k] = v
+	}
+	busy := make(map[uint64]struct{}, len(q.inflight))
+	for k := range q.inflight {
+		busy[k] = struct{}{}
 	}
 	q.schedMu.Unlock()
 
@@ -200,6 +231,9 @@ func (q *Queue) Next(now time.Time) (rec Record, found bool, wakeAt time.Time, e
 		c := tx.Bucket(bucketPending).Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			seq := binary.BigEndian.Uint64(k)
+			if _, ok := busy[seq]; ok {
+				continue
+			}
 			h, payload, err := decodeRecord(v)
 			if err != nil {
 				return fmt.Errorf("corrupt record %d: %w", seq, err)
@@ -230,7 +264,26 @@ func (q *Queue) Next(now time.Time) (rec Record, found bool, wakeAt time.Time, e
 		}
 		return nil
 	})
+	if err == nil && found && claim {
+		q.schedMu.Lock()
+		q.inflight[rec.Seq] = struct{}{}
+		q.schedMu.Unlock()
+	}
 	return rec, found, wakeAt, err
+}
+
+// Release returns a claimed record without changing it, for a holder that
+// gave up (for example on shutdown) before knowing the outcome. The record
+// becomes claimable again at once.
+func (q *Queue) Release(seq uint64) {
+	q.release(seq)
+	q.signal()
+}
+
+func (q *Queue) release(seq uint64) {
+	q.schedMu.Lock()
+	delete(q.inflight, seq)
+	q.schedMu.Unlock()
 }
 
 // Defer records that delivery of seq failed: attempts is the new failure count
@@ -241,6 +294,12 @@ func (q *Queue) Defer(seq uint64, attempts int, next time.Time) error {
 	q.schedMu.Lock()
 	q.sched[seq] = schedule{attempts: attempts, next: next}
 	q.schedMu.Unlock()
+
+	// The in-memory schedule is in place, so releasing now cannot turn a
+	// backed-off record into a hot retry loop. Waking idle workers lets one of
+	// them arm a timer for the new due time.
+	defer q.signal()
+	defer q.release(seq)
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -270,7 +329,8 @@ func (q *Queue) forget(seq uint64) {
 	q.schedMu.Unlock()
 }
 
-// Ack removes a delivered record.
+// Ack removes a delivered record and, on success, releases its claim. When it
+// fails the record stays claimed so the caller can Defer it.
 func (q *Queue) Ack(seq uint64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -291,8 +351,10 @@ func (q *Queue) Ack(seq uint64) error {
 		return b.Delete(seqKey(seq))
 	})
 	if err != nil {
+		// Still lent out: the holder decides what to do next (Defer).
 		return err
 	}
+	q.release(seq)
 	if removed {
 		q.forget(seq)
 		q.pendingCount = max(q.pendingCount-1, 0)
@@ -347,8 +409,10 @@ func (q *Queue) Fail(seq uint64, status int, reason string) error {
 		return nil
 	})
 	if err != nil {
+		// Still lent out: the holder decides what to do next (Defer).
 		return err
 	}
+	q.release(seq)
 	if !found {
 		return nil
 	}

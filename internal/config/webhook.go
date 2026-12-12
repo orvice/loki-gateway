@@ -14,6 +14,9 @@ const (
 	DefaultWebhookMaxPendingBytes = 256 << 20 // 256 MiB
 	defaultWebhookRetryInitialMS  = 1000
 	defaultWebhookRetryMaxMS      = 5 * 60 * 1000
+	defaultWebhookWorkers         = 1
+	// MaxWebhookWorkers is the upper bound of webhook.workers.
+	MaxWebhookWorkers = 64
 )
 
 // WebhookConfig describes the optional fan-out of selected Loki streams to an
@@ -26,8 +29,12 @@ type WebhookConfig struct {
 	Match          map[string]LabelValues `yaml:"match"`
 	NodeLabel      string                 `yaml:"node_label"`
 	TimeoutMS      int                    `yaml:"timeout_ms"`
-	Queue          WebhookQueue           `yaml:"queue"`
-	Retry          WebhookRetry           `yaml:"retry"`
+	// Workers is the number of concurrent delivery goroutines (1..64,
+	// default 1). The receiver dedupes by Idempotency-Key, so batches need not
+	// be delivered strictly one after another.
+	Workers int          `yaml:"workers"`
+	Queue   WebhookQueue `yaml:"queue"`
+	Retry   WebhookRetry `yaml:"retry"`
 
 	// BearerToken is resolved from BearerTokenEnv by Validate. It is never read
 	// from YAML so that the secret stays in the environment.
@@ -142,6 +149,13 @@ func (c *WebhookConfig) Validate() error {
 	}
 	if c.TimeoutMS == 0 {
 		c.TimeoutMS = defaultWebhookTimeoutMS
+	}
+
+	if c.Workers < 0 || c.Workers > MaxWebhookWorkers {
+		return fmt.Errorf("webhook.workers must be between 1 and %d (got %d)", MaxWebhookWorkers, c.Workers)
+	}
+	if c.Workers == 0 {
+		c.Workers = defaultWebhookWorkers
 	}
 
 	if strings.TrimSpace(c.Queue.Path) == "" {

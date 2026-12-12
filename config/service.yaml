@@ -39,6 +39,7 @@ webhook:
     # compose_service: [v2ray, trojan, trajon]
   node_label: "node_id"          # example only: label that maps to a MU node
   timeout_ms: 5000
+  # workers: 1                 # concurrent delivery goroutines, 1..64 (default 1); raise to drain a backlog faster
   queue:
     path: "/var/lib/loki-gateway/webhook.db"   # put on a persistent volume
     max_pending_bytes: 268435456               # 256 MiB of undelivered payload
