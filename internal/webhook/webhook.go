@@ -13,7 +13,14 @@ import (
 	"sync"
 
 	"github.com/orvice/loki-gateway/internal/config"
+	"github.com/orvice/loki-gateway/internal/lokipush"
 	"github.com/orvice/loki-gateway/internal/metrics"
+)
+
+// Stream and PushRequest are the shared Loki push types; see package lokipush.
+type (
+	Stream      = lokipush.Stream
+	PushRequest = lokipush.PushRequest
 )
 
 // ErrUnavailable means matched streams could not be made durable (queue full
@@ -83,27 +90,35 @@ func (d *Dispatcher) Close() error {
 // be persisted, and one wrapping ErrPayloadTooLarge when a compressed body
 // expands past the decode limit.
 func (d *Dispatcher) Capture(body []byte, headers http.Header) error {
-	req, err := Decode(body, headers)
-	if err != nil {
-		reason := ReasonJSON
-		var de *DecodeError
-		if errors.As(err, &de) {
+	req, err := lokipush.Decode(body, headers)
+	return d.CaptureDecoded(req, err, headers)
+}
+
+// CaptureDecoded is Capture for a push the caller has already decoded: req and
+// decodeErr are the results of lokipush.Decode. It lets a request be decoded
+// once and shared between webhook capture and Loki routing. Error semantics
+// are identical to Capture.
+func (d *Dispatcher) CaptureDecoded(req lokipush.PushRequest, decodeErr error, headers http.Header) error {
+	if decodeErr != nil {
+		reason := lokipush.ReasonJSON
+		var de *lokipush.DecodeError
+		if errors.As(decodeErr, &de) {
 			reason = de.Reason
 		}
-		if reason == ReasonTooLarge {
+		if reason == lokipush.ReasonTooLarge {
 			metrics.WebhookPayloadTooLarge()
 			d.logger.Error("webhook: decompressed push body exceeds limit, refusing push",
-				"limit_bytes", maxDecodedBytes,
+				"limit_bytes", lokipush.MaxDecodedBytes,
 				"content_encoding", headers.Get("Content-Encoding"),
 				"content_type", headers.Get("Content-Type"))
-			return fmt.Errorf("%w: limit %d bytes", ErrPayloadTooLarge, maxDecodedBytes)
+			return fmt.Errorf("%w: limit %d bytes", ErrPayloadTooLarge, lokipush.MaxDecodedBytes)
 		}
 		metrics.WebhookDecodeError(reason)
 		d.logger.Warn("webhook: cannot decode push body, not evaluated for webhook delivery",
 			"reason", reason,
 			"content_type", headers.Get("Content-Type"),
 			"content_encoding", headers.Get("Content-Encoding"),
-			"error", err)
+			"error", decodeErr)
 		return nil
 	}
 

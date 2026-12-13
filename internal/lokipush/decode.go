@@ -1,4 +1,7 @@
-package webhook
+// Package lokipush decodes Loki push requests (JSON, gzip JSON, and
+// Snappy-compressed protobuf) into a shared stream representation used by both
+// the webhook capture path and the push routing path.
+package lokipush
 
 import (
 	"bytes"
@@ -17,9 +20,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// maxDecodedBytes bounds decompressed push bodies so a tiny hostile payload
-// cannot exhaust memory in the webhook path.
-var maxDecodedBytes = 128 << 20
+// MaxDecodedBytes bounds decompressed push bodies so a tiny hostile payload
+// cannot exhaust memory while decoding.
+var MaxDecodedBytes = 128 << 20
 
 // errDecodedTooLarge marks a body whose decompressed size exceeds the limit.
 var errDecodedTooLarge = errors.New("decoded body too large")
@@ -99,6 +102,13 @@ func Decode(body []byte, headers http.Header) (PushRequest, error) {
 	return req, nil
 }
 
+// IsTooLarge reports whether err means the decompressed body exceeded
+// MaxDecodedBytes.
+func IsTooLarge(err error) bool {
+	var de *DecodeError
+	return errors.As(err, &de) && de.Reason == ReasonTooLarge
+}
+
 func reasonFor(err error, fallback string) string {
 	if errors.Is(err, errDecodedTooLarge) {
 		return ReasonTooLarge
@@ -112,11 +122,11 @@ func gunzip(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Close()
-	decoded, err := io.ReadAll(io.LimitReader(r, int64(maxDecodedBytes)+1))
+	decoded, err := io.ReadAll(io.LimitReader(r, int64(MaxDecodedBytes)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(decoded) > maxDecodedBytes {
+	if len(decoded) > MaxDecodedBytes {
 		return nil, errDecodedTooLarge
 	}
 	return decoded, nil
@@ -127,7 +137,7 @@ func snappyDecode(body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n > maxDecodedBytes {
+	if n > MaxDecodedBytes {
 		return nil, errDecodedTooLarge
 	}
 	return snappy.Decode(nil, body)

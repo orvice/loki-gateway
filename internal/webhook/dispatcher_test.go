@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/orvice/loki-gateway/internal/config"
+	"github.com/orvice/loki-gateway/internal/lokipush"
 )
 
 func newTestDispatcher(t *testing.T, mutate func(*config.WebhookConfig)) *Dispatcher {
@@ -114,7 +115,7 @@ func TestCaptureRefusesBodyOverRealLimit(t *testing.T) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	chunk := make([]byte, 1<<20)
-	for i := 0; i <= maxDecodedBytes>>20; i++ { // 129 MiB of zeros
+	for i := 0; i <= lokipush.MaxDecodedBytes>>20; i++ { // 129 MiB of zeros
 		_, _ = zw.Write(chunk)
 	}
 	_ = zw.Close()
@@ -137,4 +138,22 @@ func TestCaptureStillToleratesOtherDecodeErrors(t *testing.T) {
 	if err := d.Capture([]byte("x"), http.Header{"Content-Encoding": {"br"}}); err != nil {
 		t.Fatalf("unsupported encoding must not be refused: %v", err)
 	}
+}
+
+func withDecodeLimit(t *testing.T, n int) {
+	t.Helper()
+	old := lokipush.MaxDecodedBytes
+	lokipush.MaxDecodedBytes = n
+	t.Cleanup(func() { lokipush.MaxDecodedBytes = old })
+}
+
+// jsonPushOfSize returns a valid Loki JSON push of exactly size bytes.
+func jsonPushOfSize(t *testing.T, size int) []byte {
+	t.Helper()
+	const head, tail = `{"streams":[{"stream":{"a":"b"},"values":[["1","`, `"]]}]}`
+	fill := size - len(head) - len(tail)
+	if fill < 0 {
+		t.Fatalf("size too small")
+	}
+	return []byte(head + string(bytes.Repeat([]byte("x"), fill)) + tail)
 }
