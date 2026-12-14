@@ -1,4 +1,4 @@
-package webhook
+package lokipush
 
 import (
 	"bytes"
@@ -159,9 +159,9 @@ func TestParseLabels(t *testing.T) {
 
 func withDecodeLimit(t *testing.T, n int) {
 	t.Helper()
-	old := maxDecodedBytes
-	maxDecodedBytes = n
-	t.Cleanup(func() { maxDecodedBytes = old })
+	old := MaxDecodedBytes
+	MaxDecodedBytes = n
+	t.Cleanup(func() { MaxDecodedBytes = old })
 }
 
 // jsonPushOfSize returns a valid Loki JSON push of exactly size bytes.

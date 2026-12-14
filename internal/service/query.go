@@ -44,7 +44,7 @@ func (s *QueryService) Proxy(ctx context.Context, w http.ResponseWriter, in *htt
 	}
 
 	start := time.Now()
-	defer metrics.RecordLatency(target.Name, "query", time.Since(start).Seconds())
+	defer func() { metrics.RecordLatency(target.Name, "query", time.Since(start).Seconds()) }()
 
 	metrics.RecordAttempt(target.Name, "query")
 	statusCode, err := s.forwarder.ProxyQuery(ctx, target, w, in)

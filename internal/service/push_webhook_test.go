@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/orvice/loki-gateway/internal/config"
+	"github.com/orvice/loki-gateway/internal/lokipush"
 	"github.com/orvice/loki-gateway/internal/webhook"
 )
 
@@ -107,9 +108,9 @@ func TestWebhookMixedPushSplitsAcrossLokiAndWebhook(t *testing.T) {
 	waitCalls(t, fwd.ch, 2)
 
 	// Loki routing is unchanged: matched stream follows its rule, the other goes to default.
-	byTarget := map[string]pushRequest{}
+	byTarget := map[string]lokipush.PushRequest{}
 	for _, c := range fwd.snapshot() {
-		var req pushRequest
+		var req lokipush.PushRequest
 		if err := json.Unmarshal(c.body, &req); err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +323,7 @@ func TestWebhookIsolatesStreamsWithoutNodeLabel(t *testing.T) {
 	if len(calls) != 1 || calls[0].target != "loki-b" {
 		t.Fatalf("loki routing changed: %+v", calls)
 	}
-	var lokiReq pushRequest
+	var lokiReq lokipush.PushRequest
 	if err := json.Unmarshal(calls[0].body, &lokiReq); err != nil || len(lokiReq.Streams) != 3 {
 		t.Fatalf("Loki must still receive all 3 streams: %s (%v)", calls[0].body, err)
 	}
@@ -431,5 +432,51 @@ func TestWebhookPayloadTooLargeRefusesBeforeLoki(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := len(fwd.snapshot()); n != 0 {
 		t.Fatalf("oversized push was forwarded to Loki %d times", n)
+	}
+}
+
+// Protobuf push through the real dispatcher plus routing: the webhook gets the
+// matching stream, Loki routing splits by rule into valid JSON payloads.
+func TestWebhookAndRoutingShareOneProtobufDecode(t *testing.T) {
+	mu := newMUReceiver(t)
+	fwd := &pushForwarderMock{ch: make(chan struct{}, 2)}
+	svc := NewPushService(webhookTestLokiCfg(), fwd, nil).WithWebhook(newDispatcher(t, mu.srv.URL, 1<<20))
+
+	body := snappyProtoPush(
+		protoStreamSpec{`{service="v2ray", node_id="n1", env="staging"}`, [][]byte{lokiProtoEntry(1700000000, 42, "hit", [2]string{"k", "v"})}},
+		protoStreamSpec{`{service="nginx", env="prod"}`, [][]byte{lokiProtoEntry(1700000001, 0, "miss")}},
+	)
+	if err := svc.HandlePush(context.Background(), body, http.Header{"Content-Type": {"application/x-protobuf"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, fwd.ch, 2)
+
+	byTarget := map[string]lokipush.PushRequest{}
+	for _, c := range fwd.snapshot() {
+		var req lokipush.PushRequest
+		if err := json.Unmarshal(c.body, &req); err != nil {
+			t.Fatalf("%s payload is not Loki JSON: %v", c.target, err)
+		}
+		byTarget[c.target] = req
+	}
+	if s := byTarget["loki-b"].Streams; len(s) != 1 || s[0].Stream["service"] != "v2ray" ||
+		string(s[0].Values[0]) != `["1700000000000000042","hit",{"k":"v"}]` {
+		t.Fatalf("loki-b: %+v", byTarget["loki-b"])
+	}
+	if s := byTarget["loki-a"].Streams; len(s) != 1 || s[0].Stream["service"] != "nginx" {
+		t.Fatalf("loki-a: %+v", byTarget["loki-a"])
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(mu.posts()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	posts := mu.posts()
+	if len(posts) != 1 {
+		t.Fatalf("want 1 webhook post, got %d", len(posts))
+	}
+	var got webhook.PushRequest
+	if err := json.Unmarshal(posts[0].body, &got); err != nil || len(got.Streams) != 1 || got.Streams[0].Stream["node_id"] != "n1" {
+		t.Fatalf("webhook payload: %s (%v)", posts[0].body, err)
 	}
 }

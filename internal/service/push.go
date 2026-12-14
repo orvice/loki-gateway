@@ -1,20 +1,17 @@
 package service
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/orvice/loki-gateway/internal/config"
 	"github.com/orvice/loki-gateway/internal/forwarder"
+	"github.com/orvice/loki-gateway/internal/lokipush"
 	"github.com/orvice/loki-gateway/internal/metrics"
 	"github.com/orvice/loki-gateway/internal/routing"
 	"github.com/orvice/loki-gateway/internal/webhook"
@@ -35,20 +32,21 @@ type WebhookCapturer interface {
 	Capture(body []byte, headers http.Header) error
 }
 
+// DecodedWebhookCapturer is implemented by capturers that can reuse an
+// already-decoded push, so one request is decoded exactly once for both
+// webhook capture and routing. decodeErr is the error returned by
+// lokipush.Decode (req is then meaningless); the capturer applies its own
+// policy to it, including refusing the push with ErrPayloadTooLarge.
+type DecodedWebhookCapturer interface {
+	WebhookCapturer
+	CaptureDecoded(req lokipush.PushRequest, decodeErr error, headers http.Header) error
+}
+
 type PushService struct {
 	cfg       config.LokiConfig
 	forwarder forwarder.Client
 	logger    *slog.Logger
 	webhook   WebhookCapturer
-}
-
-type pushRequest struct {
-	Streams []pushStream `json:"streams"`
-}
-
-type pushStream struct {
-	Stream map[string]string `json:"stream"`
-	Values [][]string        `json:"values"`
 }
 
 func NewPushService(cfg config.LokiConfig, f forwarder.Client, logger *slog.Logger) *PushService {
@@ -65,59 +63,87 @@ func (s *PushService) WithWebhook(w WebhookCapturer) *PushService {
 	return s
 }
 
+// HandlePush decodes the push once (Loki JSON, gzip JSON or Snappy protobuf),
+// durably captures webhook streams, then routes the streams to Loki targets.
+//
+// When every stream resolves to the same target the original body and headers
+// are forwarded untouched. Only a push that must be split across targets is
+// re-encoded as Loki JSON, one payload per target.
 func (s *PushService) HandlePush(ctx context.Context, body []byte, headers http.Header) error {
+	req, decodeErr := lokipush.Decode(body, headers)
+
 	// The webhook batch is committed before any Loki forwarding starts, so a
-	// refusal (queue full, disk error) leaves nothing half-delivered and the
-	// upstream retry of the whole push is safe.
+	// refusal (queue full, disk error, oversized body) leaves nothing
+	// half-delivered and the upstream retry of the whole push is safe.
 	if s.webhook != nil {
-		if err := s.webhook.Capture(body, headers); err != nil {
+		var err error
+		if dc, ok := s.webhook.(DecodedWebhookCapturer); ok {
+			err = dc.CaptureDecoded(req, decodeErr, headers)
+		} else {
+			err = s.webhook.Capture(body, headers)
+		}
+		if err != nil {
 			return err
 		}
 	}
 
-	decodeBody, decoded, err := decodePushBodyForRouting(body, headers)
-	if err != nil {
-		s.logger.Error("decode push body failed, fallback to default target", "encoding", headers.Get("Content-Encoding"), "error", err)
+	if decodeErr != nil {
+		s.logger.Error("decode push failed, fallback to default target",
+			"content_type", headers.Get("Content-Type"),
+			"content_encoding", headers.Get("Content-Encoding"),
+			"error", decodeErr)
 		return s.forwardRawToDefault(ctx, body, headers)
 	}
 
-	var req pushRequest
-	if err := json.Unmarshal(decodeBody, &req); err != nil {
-		s.logger.Error("decode push payload failed, fallback to default target", "error", err)
-		return s.forwardRawToDefault(ctx, body, headers)
-	}
-	if req.Streams == nil {
-		s.logger.Error("push payload missing streams, fallback to default target")
-		return s.forwardRawToDefault(ctx, body, headers)
-	}
-
-	buckets := make(map[string][]pushStream)
+	// Resolve targets per stream, remembering first-seen target order.
+	var order []string
+	buckets := make(map[string][]lokipush.Stream)
 	for _, stream := range req.Streams {
 		targets := routing.MatchTargets(stream.Stream, s.cfg.Rules)
 		if len(targets) == 0 {
 			targets = []string{s.cfg.DefaultTarget}
 		}
 		for _, target := range targets {
+			if _, seen := buckets[target]; !seen {
+				order = append(order, target)
+			}
 			buckets[target] = append(buckets[target], stream)
 		}
 	}
 
-	forwardHeaders := headers
-	if decoded {
-		forwardHeaders = cloneHeaders(headers)
-		forwardHeaders.Del("Content-Encoding")
-		forwardHeaders.Del("Content-Length")
+	bg := context.WithoutCancel(ctx)
+
+	// Single destination (including a push with no streams, which goes to the
+	// default target): pass the original bytes and headers through, keeping the
+	// sender's compression and structured metadata.
+	if len(order) <= 1 {
+		targetName := s.cfg.DefaultTarget
+		if len(order) == 1 {
+			targetName = order[0]
+		}
+		target, ok := s.cfg.TargetByName(targetName)
+		if !ok {
+			s.logger.Error("skip unknown target at runtime", "target", targetName)
+			return nil
+		}
+		go s.forwardPush(bg, target, body, headers)
+		return nil
 	}
 
-	bg := context.WithoutCancel(ctx)
-	for targetName, streams := range buckets {
+	// Multiple destinations: split by target and re-encode as Loki JSON.
+	forwardHeaders := cloneHeaders(headers)
+	forwardHeaders.Del("Content-Encoding")
+	forwardHeaders.Del("Content-Length")
+	forwardHeaders.Set("Content-Type", "application/json")
+
+	for _, targetName := range order {
 		target, ok := s.cfg.TargetByName(targetName)
 		if !ok {
 			s.logger.Error("skip unknown target at runtime", "target", targetName)
 			continue
 		}
 
-		payload, err := json.Marshal(pushRequest{Streams: streams})
+		payload, err := json.Marshal(lokipush.PushRequest{Streams: buckets[targetName]})
 		if err != nil {
 			s.logger.Error("marshal push payload failed", "target", targetName, "error", err)
 			continue
@@ -141,7 +167,7 @@ func (s *PushService) forwardRawToDefault(ctx context.Context, body []byte, head
 
 func (s *PushService) forwardPush(ctx context.Context, target config.LokiTarget, payload []byte, headers http.Header) {
 	start := time.Now()
-	defer metrics.RecordLatency(target.Name, "push", time.Since(start).Seconds())
+	defer func() { metrics.RecordLatency(target.Name, "push", time.Since(start).Seconds()) }()
 
 	metrics.RecordAttempt(target.Name, "push")
 	if err := s.forwarder.PostPush(ctx, target, payload, headers); err != nil {
@@ -157,27 +183,6 @@ func reasonFromError(err error) string {
 		return ""
 	}
 	return fmt.Sprintf("%T", err)
-}
-
-func decodePushBodyForRouting(body []byte, headers http.Header) ([]byte, bool, error) {
-	encoding := strings.ToLower(strings.TrimSpace(headers.Get("Content-Encoding")))
-	switch encoding {
-	case "", "identity":
-		return body, false, nil
-	case "gzip":
-		r, err := gzip.NewReader(bytes.NewReader(body))
-		if err != nil {
-			return nil, true, err
-		}
-		defer r.Close()
-		decoded, err := io.ReadAll(r)
-		if err != nil {
-			return nil, true, err
-		}
-		return decoded, true, nil
-	default:
-		return nil, true, fmt.Errorf("unsupported content encoding: %s", encoding)
-	}
 }
 
 func cloneHeaders(src http.Header) http.Header {
